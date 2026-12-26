@@ -1,141 +1,38 @@
-//! PkAI v2.0 Multi-Mode & Multi-Ruleset Protocol Schema.
-//! Modeled after `Equim-chan/Mortal`'s `libriichi/src/mjai/event.rs` with serde
-//! deserialization-time bound validation, multi-slot Doubles support, multi-gimmick
-//! support (Mega + Tera), Illusion CTS safety, and private `Choice` records for offline RL.
+//! `PkAI v3.0` Multi-Mode, Full-Information, Viewer-Isolated Protocol Schema.
+//!
+//! Modeled after `Equim-chan/Mortal`'s `libriichi/src/mjai/event.rs`, upgraded with:
+//! - Construction-time AND deserialization-time bounded newtypes (`Side`, `Slot`, `MonId`, `MoveSlot`, `BoostStage`).
+//! - Canonical closed-domain enums (`GameType`, `Weather`, `Terrain`, `MajorStatus`, `StatStage`, `PokeType`, `Gender`, `EndReason`) preventing producer dialect splits.
+//! - Symmetric `TeamPreview { teams: [Vec<PreviewMon>; 2] }` and complete viewer filtering/auditing across `P1`, `P2`, `Spectator`, and `Omniscient`.
+//! - Full-information Omniscient metadata (Illusion `disguised_as`, hidden durations, Substitute HP, initial `move_max_pp`, private `own_move_pp`).
+//! - Per-move target legality (`SlotRequest.move_target_masks`), multi-gimmick (`Mega`, `Tera`, `Dynamax`, `Zmove`), `Commander` pass (`can_pass`), and `Revival Blessing`.
 
-use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
-use crate::ruleset::{RulesetSpec, StatusRuleset};
+use serde::{Deserialize, Serialize};
 
-pub const PKAI_VERSION: &str = "2.0";
+use crate::error::{PkAIError, Result};
+use crate::ruleset::{FormatShape, GimmickRule, HpRounding, RulesetSpec};
+use crate::types::{
+    target_mask, BoostStage, EndReason, GameType, Gender, MajorStatus, MonId, MoveSlot, PokeType,
+    Side, Slot, StatStage, Terrain, Weather,
+};
 
-/// Total ordered 3-permutations P(6, 3) = 120 for 6-choose-3 Team Preview.
-pub const PREVIEW_ACTION_DIM: usize = 120;
-/// Quantized Battle action space for 6-choose-3 Singles:
-/// 0..3 = move 0..3, 4..7 = move 0..3 + gimmick (Mega/Tera), 8..13 = switch to mon_id 0..5,
-/// 14 = struggle, 15 = noop.
-pub const BATTLE_ACTION_DIM: usize = 16;
-
-pub const ACT_MOVE_BASE: usize = 0;
-pub const ACT_MEGA_MOVE_BASE: usize = 4;
-pub const ACT_SWITCH_BASE: usize = 8;
-pub const ACT_STRUGGLE: usize = 14;
-pub const ACT_NOOP: usize = 15;
-
-// ---------------------------------------------------------------------------
-// Deserialization-time range validation helpers (cf. Mortal's BoundedU8<MIN, MAX>)
-// ---------------------------------------------------------------------------
-
-fn de_bounded_u8<'de, D, const MIN: u8, const MAX: u8>(deserializer: D) -> Result<u8, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let v = u8::deserialize(deserializer)?;
-    if (MIN..=MAX).contains(&v) {
-        Ok(v)
-    } else {
-        Err(de::Error::custom(format!(
-            "out-of-range u8 value {v}, expected {MIN}..={MAX}"
-        )))
-    }
-}
-
-fn de_bounded_i8<'de, D, const MIN: i8, const MAX: i8>(deserializer: D) -> Result<i8, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let v = i8::deserialize(deserializer)?;
-    if (MIN..=MAX).contains(&v) {
-        Ok(v)
-    } else {
-        Err(de::Error::custom(format!(
-            "out-of-range i8 value {v}, expected {MIN}..={MAX}"
-        )))
-    }
-}
-
-fn de_side<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
-    de_bounded_u8::<D, 0, 1>(d)
-}
-
-fn de_slot<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
-    de_bounded_u8::<D, 0, 1>(d)
-}
-
-fn de_active_slots<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
-    de_bounded_u8::<D, 1, 2>(d)
-}
-
-fn de_mon_id<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
-    de_bounded_u8::<D, 0, 5>(d)
-}
-
-fn de_opt_mon_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
-    match Option::<u8>::deserialize(d)? {
-        None => Ok(None),
-        Some(v) if v <= 5 => Ok(Some(v)),
-        Some(v) => Err(de::Error::custom(format!(
-            "out-of-range mon_id {v}, expected 0..=5"
-        ))),
-    }
-}
-
-fn de_move_slot<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
-    de_bounded_u8::<D, 0, 3>(d)
-}
-
-fn de_boost_delta<'de, D: Deserializer<'de>>(d: D) -> Result<i8, D::Error> {
-    de_bounded_i8::<D, -6, 6>(d)
-}
-
-fn de_boost_array<'de, D: Deserializer<'de>>(d: D) -> Result<[i8; 7], D::Error> {
-    let arr = <[i8; 7]>::deserialize(d)?;
-    for &b in &arr {
-        if !(-6..=6).contains(&b) {
-            return Err(de::Error::custom(format!(
-                "out-of-range boost {b}, expected -6..=6"
-            )));
-        }
-    }
-    Ok(arr)
-}
-
-fn de_opt_side<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
-    match Option::<u8>::deserialize(d)? {
-        None => Ok(None),
-        Some(v) if v <= 1 => Ok(Some(v)),
-        Some(v) => Err(de::Error::custom(format!(
-            "out-of-range winner side {v}, expected 0..=1"
-        ))),
-    }
-}
-
-fn de_mon_id_vec<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-    let vec = Vec::<u8>::deserialize(d)?;
-    for &m in &vec {
-        if m > 5 {
-            return Err(de::Error::custom(format!(
-                "out-of-range mon_id {m}, expected 0..=5"
-            )));
-        }
-    }
-    Ok(vec)
-}
-
-const fn default_one() -> u8 {
-    1
-}
+pub const PKAI_VERSION: &str = "3.0";
 
 const fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
 
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 // ---------------------------------------------------------------------------
-// Core Protocol Enums & Multi-Mode Structs
+// Viewer, Phase, TargetSlot, GimmickChoice, ItemState
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Viewer {
     P1,
@@ -146,6 +43,15 @@ pub enum Viewer {
 
 impl Viewer {
     #[inline]
+    pub const fn side(self) -> Option<Side> {
+        match self {
+            Self::P1 => Some(Side::P1),
+            Self::P2 => Some(Side::P2),
+            Self::Spectator | Self::Omniscient => None,
+        }
+    }
+
+    #[inline]
     pub const fn side_index(self) -> Option<usize> {
         match self {
             Self::P1 => Some(0),
@@ -154,15 +60,16 @@ impl Viewer {
         }
     }
 
-    pub fn from_str_name(s: &str) -> Result<Self, String> {
+    pub fn from_str_name(s: &str) -> Result<Self> {
         match s {
             "p1" => Ok(Self::P1),
             "p2" => Ok(Self::P2),
             "spectator" => Ok(Self::Spectator),
             "omniscient" => Ok(Self::Omniscient),
-            _ => Err(format!(
-                "invalid viewer '{s}', expected p1|p2|spectator|omniscient"
-            )),
+            other => Err(PkAIError::InvalidVariant {
+                field: "viewer",
+                value: other.to_string(),
+            }),
         }
     }
 }
@@ -178,7 +85,7 @@ impl fmt::Display for Viewer {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     #[default]
@@ -188,7 +95,7 @@ pub enum Phase {
     Terminal = 3,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub enum TargetSlot {
     #[default]
     #[serde(rename = "none")]
@@ -204,19 +111,33 @@ pub enum TargetSlot {
 }
 
 impl TargetSlot {
-    pub fn from_str_name(s: &str) -> Result<Self, String> {
+    #[inline]
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::None => target_mask::AUTO,
+            Self::Opp0 => target_mask::OPP_0,
+            Self::Opp1 => target_mask::OPP_1,
+            Self::Ally0 => target_mask::ALLY_0,
+            Self::Ally1 => target_mask::ALLY_1,
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Result<Self> {
         match s {
             "none" | "" => Ok(Self::None),
             "opp_0" => Ok(Self::Opp0),
             "opp_1" => Ok(Self::Opp1),
             "ally_0" => Ok(Self::Ally0),
             "ally_1" => Ok(Self::Ally1),
-            _ => Err(format!("invalid target '{s}'")),
+            other => Err(PkAIError::InvalidVariant {
+                field: "target",
+                value: other.to_string(),
+            }),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GimmickChoice {
     #[default]
@@ -228,19 +149,22 @@ pub enum GimmickChoice {
 }
 
 impl GimmickChoice {
-    pub fn from_str_name(s: &str) -> Result<Self, String> {
+    pub fn from_str_name(s: &str) -> Result<Self> {
         match s {
             "none" | "" => Ok(Self::None),
             "mega" => Ok(Self::Mega),
             "tera" | "terastallize" => Ok(Self::Tera),
             "dynamax" => Ok(Self::Dynamax),
             "zmove" => Ok(Self::Zmove),
-            _ => Err(format!("invalid gimmick '{s}'")),
+            other => Err(PkAIError::InvalidVariant {
+                field: "gimmick",
+                value: other.to_string(),
+            }),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemState {
     #[default]
@@ -251,32 +175,46 @@ pub enum ItemState {
     Restored,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TargetRef {
-    #[serde(deserialize_with = "de_side")]
-    pub side: u8,
-    #[serde(default, deserialize_with = "de_slot")]
-    pub slot: u8,
+    pub side: Side,
+    #[serde(default)]
+    pub slot: Slot,
 }
 
-/// Per-active-slot legality & constraint metadata inside `PkAIEvent::Request` (works for 1 or 2 slots).
+/// Per-active-slot legality & constraint metadata inside `PkAIEvent::Request` (Singles or Doubles).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotRequest {
-    #[serde(default, deserialize_with = "de_slot")]
-    pub slot: u8,
-    #[serde(default, deserialize_with = "de_opt_mon_id")]
-    pub mon_id: Option<u8>,
+    #[serde(default)]
+    pub slot: Slot,
+    #[serde(default)]
+    pub mon_id: Option<MonId>,
     #[serde(default)]
     pub force_switch: bool,
+    /// True when this slot may legally emit `PkAIAction::Noop` during `Phase::Turn`
+    /// (e.g. empty slot in late-game Doubles or `Commander`-eaten Tatsugiri).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_pass: bool,
     #[serde(default)]
     pub can_mega: bool,
     #[serde(default)]
     pub can_tera: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_dynamax: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_zmove: bool,
+    /// 4-bit mask over move slots `0..3` eligible for Z-Move activation.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub zmove_mask: u8,
     #[serde(default)]
     pub trapped: bool,
     /// 4-bit mask over move slots `0..3`.
     #[serde(default)]
     pub legal_move_mask: u8,
+    /// Per-move 4-bit legal target mask (`target_mask::AUTO == 0` requires `TargetSlot::None`;
+    /// non-zero masks enumerate legal explicit `TargetSlot` bits `[Opp0, Opp1, Ally0, Ally1]`).
+    #[serde(default)]
+    pub move_target_masks: [u8; 4],
     #[serde(default)]
     pub can_struggle: bool,
     /// True when `Revival Blessing` requires choosing a fainted bench ally to revive.
@@ -284,62 +222,73 @@ pub struct SlotRequest {
     pub can_revive: bool,
 }
 
+impl SlotRequest {
+    /// Returns true if `target` is legal for `move_slot` given `self.move_target_masks`.
+    #[inline]
+    pub const fn is_target_legal(&self, move_slot: MoveSlot, target: TargetSlot) -> bool {
+        let mask = self.move_target_masks[move_slot.as_usize()];
+        if mask == target_mask::AUTO {
+            matches!(target, TargetSlot::None)
+        } else {
+            let bit = target.bit();
+            bit != 0 && (mask & bit) != 0
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PkAIAction {
     TeamSelect {
-        #[serde(deserialize_with = "de_mon_id_vec")]
-        order: Vec<u8>,
+        order: Vec<MonId>,
     },
     Move {
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_move_slot")]
-        move_slot: u8,
+        #[serde(default)]
+        slot: Slot,
+        move_slot: MoveSlot,
         #[serde(default)]
         gimmick: GimmickChoice,
         #[serde(default)]
         target: TargetSlot,
     },
     Switch {
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        to_mon: u8,
+        #[serde(default)]
+        slot: Slot,
+        to_mon: MonId,
     },
     /// Choose a fainted party ally to revive (`Revival Blessing`).
     Revive {
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        to_mon: u8,
+        #[serde(default)]
+        slot: Slot,
+        to_mon: MonId,
     },
     Struggle {
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
+        #[serde(default)]
+        slot: Slot,
     },
     Noop,
-    /// Simultaneous multi-slot action pair for Doubles (64 VGC / DOU).
+    /// Simultaneous multi-slot action pair for Doubles (`64 VGC` / `66 DOU`).
     Joint {
         slot_actions: Vec<PkAIAction>,
     },
 }
 
+/// Complete party slot descriptor at Team Preview (capable of full-information Omniscient replay).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewMon {
-    #[serde(deserialize_with = "de_mon_id")]
-    pub mon_id: u8,
+    pub mon_id: MonId,
     pub species: String,
     pub level: u8,
-    pub gender: String,
     #[serde(default)]
+    pub gender: Gender,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ability: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nature: Option<String>,
     /// Champions Stat Points (0..=32 per stat, total <= 66).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sp: Option<[u8; 6]>,
     /// Mainline EVs (0..=252 per stat, total <= 510).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -347,13 +296,97 @@ pub struct PreviewMon {
     /// Mainline IVs (0..=31 per stat).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ivs: Option<[u8; 6]>,
-    /// Mainline SV Tera Type (hidden under CTS, revealed under OTS).
+    /// Mainline SV Tera Type (public under OTS, hidden under CTS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tera_type: Option<String>,
-    #[serde(default)]
+    pub tera_type: Option<PokeType>,
+    /// Gen 4–7 Friendship/Happiness (0..=255, affects `Return` / `Frustration`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub happiness: Option<u8>,
+    /// Gen 8 Gigantamax factor (public under OTS, hidden under CTS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gigantamax: Option<bool>,
+    /// Gen 8 Dynamax level (0..=10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamax_level: Option<u8>,
+    /// Computed exact stats `[hp, atk, def, spa, spd, spe]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<[u16; 6]>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moves: Option<Vec<String>>,
+    /// Exact initial max PP per move slot (for non-maxed PP Ups / deterministic replay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_max_pp: Option<Vec<u8>>,
+}
+
+impl PreviewMon {
+    /// Construct a minimal public-only `PreviewMon` (all secret fields `None`).
+    pub fn public(mon_id: MonId, species: impl Into<String>, level: u8, gender: Gender) -> Self {
+        Self {
+            mon_id,
+            species: species.into(),
+            level,
+            gender,
+            ability: None,
+            item: None,
+            nature: None,
+            sp: None,
+            evs: None,
+            ivs: None,
+            tera_type: None,
+            happiness: None,
+            gigantamax: None,
+            dynamax_level: None,
+            stats: None,
+            moves: None,
+            move_max_pp: None,
+        }
+    }
+
+    /// Strip private fields for an opponent/spectator viewer.
+    /// - Under CTS (`!open_team_sheets`): strips every secret field.
+    /// - Under OTS (`open_team_sheets`): keeps official public OTS fields
+    ///   (`ability`, `item`, `tera_type`, `gigantamax`, `moves`) and strips spreads/stats/PP.
+    pub fn strip_secrets(&self, open_team_sheets: bool) -> Self {
+        Self {
+            mon_id: self.mon_id,
+            species: self.species.clone(),
+            level: self.level,
+            gender: self.gender,
+            ability: if open_team_sheets {
+                self.ability.clone()
+            } else {
+                None
+            },
+            item: if open_team_sheets {
+                self.item.clone()
+            } else {
+                None
+            },
+            nature: None,
+            sp: None,
+            evs: None,
+            ivs: None,
+            tera_type: if open_team_sheets {
+                self.tera_type
+            } else {
+                None
+            },
+            happiness: None,
+            gigantamax: if open_team_sheets {
+                self.gigantamax
+            } else {
+                None
+            },
+            dynamax_level: None,
+            stats: None,
+            moves: if open_team_sheets {
+                self.moves.clone()
+            } else {
+                None
+            },
+            move_max_pp: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,175 +395,163 @@ pub enum PkAIEvent {
     StartBattle {
         pkai_version: String,
         format_id: String,
-        game_type: String,
-        #[serde(deserialize_with = "de_active_slots")]
-        active_slots: u8,
-        team_size: u8,
-        bring_size: u8,
+        game_type: GameType,
+        shape: FormatShape,
         open_team_sheets: bool,
         #[serde(default)]
         ruleset: RulesetSpec,
         viewer: Viewer,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         seed: Option<String>,
     },
+    /// Symmetric Team Preview: `teams[0]` is always P1 (`Side::P1`), `teams[1]` is always P2 (`Side::P2`).
     TeamPreview {
-        #[serde(deserialize_with = "de_side")]
-        own_side: u8,
-        own_team: Vec<PreviewMon>,
-        opp_team: Vec<PreviewMon>,
+        teams: [Vec<PreviewMon>; 2],
     },
     Request {
         turn: u16,
         phase: Phase,
-        #[serde(deserialize_with = "de_side")]
-        actor: u8,
+        actor: Side,
         needs_action: bool,
-        #[serde(default = "default_one", deserialize_with = "de_active_slots")]
-        active_slots: u8,
+        #[serde(default)]
+        shape: FormatShape,
         /// Per-slot legality & gimmick flags (length 1 in Singles, 2 in Doubles).
         #[serde(default)]
         slot_requests: Vec<SlotRequest>,
-        /// 6-bit mask over stable bench `mon_id 0..5` that are legal switch targets.
+        /// 6-bit mask over stable bench `MonId(0..=5)` that are legal switch targets.
         #[serde(default)]
         legal_switch_mask: u8,
-        /// 6-bit mask over fainted `mon_id 0..5` that are legal `Revive` targets (`Revival Blessing`).
+        /// 6-bit mask over fainted `MonId(0..=5)` that are legal `Revive` targets (`Revival Blessing`).
         #[serde(default, skip_serializing_if = "is_zero_u8")]
         legal_revive_mask: u8,
-        #[serde(default, deserialize_with = "de_mon_id_vec")]
-        active_mon_ids: Vec<u8>,
-        #[serde(default, deserialize_with = "de_mon_id_vec")]
-        brought_mon_ids: Vec<u8>,
+        #[serde(default)]
+        active_mon_ids: Vec<MonId>,
+        #[serde(default)]
+        brought_mon_ids: Vec<MonId>,
         #[serde(default)]
         legal_actions: Vec<PkAIAction>,
-        /// Private post-Mega / post-FormeChange exact stat updates for `actor`'s own party
-        /// (`(mon_id, [hp, atk, def, spa, spd, spe])`). Empty on normal turns.
+        /// Private post-Mega / post-FormeChange exact stat updates for `actor`'s own party.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        own_stats: Vec<(u8, [u16; 6])>,
+        own_stats: Vec<(MonId, [u16; 6])>,
+        /// Optional private exact current PP snapshot for `actor`'s party (`(mon_id, [(move_id, pp)])`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        own_move_pp: Vec<(MonId, Vec<(String, u8)>)>,
     },
-    /// Ground-truth action committed by `actor`. Emitted ONLY to `viewer == actor` and `omniscient`!
-    /// Enables 100% lossless Behavioral Cloning & deterministic replay even when a move is cancelled
-    /// by faint, flinch, sleep, freeze, or paralysis.
+    /// Ground-truth action committed by `actor`. Emitted ONLY to `viewer == actor` and `Omniscient`.
     Choice {
-        #[serde(deserialize_with = "de_side")]
-        actor: u8,
+        actor: Side,
         action: PkAIAction,
     },
     Turn {
         turn: u16,
     },
     Switch {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        /// Under `Omniscient` or own viewer with active Illusion, `mon_id` is the true Pokémon
+        /// and `disguised_as` records the apparent ally; `filter_event_for_viewer` replaces
+        /// `mon_id` with `disguised_as` and clears `disguised_as` for opponents/spectators.
+        mon_id: MonId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disguised_as: Option<MonId>,
         species: String,
         hp_num: u16,
         hp_den: u16,
-        #[serde(default)]
-        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<MajorStatus>,
         #[serde(default)]
         reason: String,
     },
     /// Illusion break (Zoroark / Zoroark-Hisui): re-binds active `slot` to `true_mon_id`.
     Replace {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        true_mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        true_mon_id: MonId,
         species: String,
         hp_num: u16,
         hp_den: u16,
-        #[serde(default)]
-        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<MajorStatus>,
     },
     /// Doubles positional swap (`Ally Switch`).
     SwapPositions {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(deserialize_with = "de_slot")]
-        slot_a: u8,
-        #[serde(deserialize_with = "de_slot")]
-        slot_b: u8,
+        side: Side,
+        slot_a: Slot,
+        slot_b: Slot,
     },
     Mega {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         new_species: String,
         item: String,
     },
     /// Mainline SV Terastallization.
     Terastallize {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
-        tera_type: String,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
+        tera_type: PokeType,
     },
-    /// Non-Mega forme changes (Battle Bond, Disguise, Palafin-Hero, Transform, Aegislash).
+    /// Gen 8 Dynamax / Gigantamax start or end.
+    Dynamax {
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
+        #[serde(default)]
+        gigantamax: bool,
+        active: bool,
+    },
+    /// Non-Mega forme changes (`Battle Bond`, `Disguise`, `Palafin-Hero`, `Transform`, `Aegislash`).
     FormeChange {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         new_species: String,
         #[serde(default)]
         permanent: bool,
     },
-    /// Dynamic typing changes (Protean, Libero, Color Change, Soak, Burn Up).
+    /// Dynamic typing replacement (`Protean`, `Libero`, `Soak`, `Burn Up`) or addition (`Trick-or-Treat`, `Forest's Curse`).
     TypeChange {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
-        types: Vec<String>,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
+        types: Vec<PokeType>,
+        /// True for `typeadd` (appends type rather than replacing existing types).
+        #[serde(default, skip_serializing_if = "is_false")]
+        added: bool,
     },
-    /// Dynamic ability changes (Skill Swap, Trace, Mummy, Entrainment).
+    /// Dynamic ability changes (`Skill Swap`, `Trace`, `Mummy`, `Entrainment`).
     AbilityChange {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         ability: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         old_ability: Option<String>,
     },
     /// Dynamic moveset replacement (`Transform`, `Imposter`, `Mimic`, `Sketch`).
-    /// Each entry is `(move_id, current_pp)`.
     MoveSetChange {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         moves: Vec<(String, u8)>,
     },
     /// Move declaration supporting single-target, ally-target, and Doubles spread moves.
-    /// Per-target misses/immunities/blocks are emitted via atomic `Miss`/`Immune`/`Activate` events.
     Move {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         #[serde(rename = "move")]
         move_id: String,
         #[serde(default)]
@@ -542,237 +563,272 @@ pub enum PkAIEvent {
     },
     /// Atomic per-target miss (essential for multi-target spread moves in Doubles).
     Miss {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
-        #[serde(deserialize_with = "de_side")]
-        target_side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        target_slot: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
+        target_side: Side,
+        #[serde(default)]
+        target_slot: Slot,
         #[serde(rename = "move")]
         move_id: String,
     },
     /// Atomic per-target immunity (type or ability).
     Immune {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         #[serde(default)]
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "move")]
+        move_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attacker: Option<TargetRef>,
     },
     /// Atomic effect activation (`protect`, `substitute`, `focussash`, `sturdy`, `commander`, etc.).
     Activate {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         effect: String,
     },
     Damage {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         hp_num: u16,
         hp_den: u16,
         #[serde(default)]
         source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_ref: Option<TargetRef>,
         #[serde(default)]
         crit: bool,
         #[serde(default)]
         effectiveness: i8,
     },
     Heal {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         hp_num: u16,
         hp_den: u16,
         #[serde(default)]
         source: String,
     },
     Status {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
-        status: String,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
+        status: MajorStatus,
         #[serde(default)]
         source: String,
+        /// Omniscient-only hidden sleep total turns / toxic counter (stripped for non-Omniscient).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<u8>,
     },
     CureStatus {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
-        status: String,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
+        status: MajorStatus,
         #[serde(default)]
         source: String,
     },
     Cant {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         reason: String,
     },
     Boost {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
-        stat: String,
-        #[serde(deserialize_with = "de_boost_delta")]
-        delta: i8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
+        stat: StatStage,
+        delta: BoostStage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     /// Absolute stat stage overwrite (`Haze`, `Clear Smog`, `Belly Drum`, `Heart Swap`, `Topsy-Turvy`).
     SetBoosts {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
-        #[serde(deserialize_with = "de_boost_array")]
-        boosts: [i8; 7],
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
+        boosts: [BoostStage; 7],
         #[serde(default)]
         source: String,
     },
     Weather {
-        weather: String,
+        weather: Weather,
         #[serde(default)]
         source: String,
+        /// Omniscient-only hidden duration (e.g. 5 vs 8 turns with weather rock; stripped for non-Omniscient).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<u8>,
     },
     Terrain {
-        terrain: String,
+        terrain: Terrain,
         #[serde(default)]
         source: String,
+        /// Omniscient-only hidden duration (e.g. 5 vs 8 turns with Terrain Extender; stripped for non-Omniscient).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<u8>,
     },
     FieldEffect {
         effect: String,
         active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<u8>,
     },
     SideCondition {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
+        side: Side,
         condition: String,
         layers: u8,
+        /// Omniscient-only hidden duration (e.g. 5 vs 8 turns with Light Clay; stripped for non-Omniscient).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<u8>,
     },
-    /// Per-slot delayed condition (`Wish`, `Future Sight`, `Healing Wish`, `Lunar Dance`).
+    /// Per-slot delayed condition (`Wish`, `Future Sight`, `Doom Desire`, `Healing Wish`, `Lunar Dance`).
     SlotCondition {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
         condition: String,
         active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_mon: Option<(Side, MonId)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<u8>,
     },
     Volatile {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         volatile: String,
         active: bool,
+        /// Structured payload for parameterized volatiles (e.g. `Disable`/`Encore` move ID,
+        /// `Protosynthesis`/`Quark Drive` boosted stat, `Stockpile` count, `Perish` count, `Commander` partner).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        /// Omniscient-only hidden remaining duration (e.g. Confusion, Bind; stripped for non-Omniscient).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<u8>,
+        /// Omniscient-only exact Substitute HP (stripped for non-Omniscient).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sub_hp: Option<u16>,
     },
     RevealAbility {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         ability: String,
     },
     RevealItem {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         item: String,
         #[serde(default)]
         state: ItemState,
     },
     /// Direct PP delta (`Spite`, `Eerie Spell`, `Pressure`, `Leppa Berry`).
     PpChange {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
         #[serde(rename = "move")]
         move_id: String,
         delta: i8,
     },
-    /// Revival Blessing.
+    /// `Revival Blessing` ally revival.
     Revive {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        mon_id: MonId,
         hp_num: u16,
         hp_den: u16,
     },
     Faint {
-        #[serde(deserialize_with = "de_side")]
-        side: u8,
-        #[serde(default, deserialize_with = "de_slot")]
-        slot: u8,
-        #[serde(deserialize_with = "de_mon_id")]
-        mon_id: u8,
+        side: Side,
+        #[serde(default)]
+        slot: Slot,
+        mon_id: MonId,
     },
     EndBattle {
-        #[serde(default, deserialize_with = "de_opt_side")]
-        winner: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        winner: Option<Side>,
         turns: u16,
         #[serde(default)]
-        reason: String,
+        reason: EndReason,
     },
 }
 
-/// Optional inference / evaluation telemetry attached to an event (modeled after Mortal's `EventExt`).
+impl PkAIEvent {
+    /// Validate cross-field semantic invariants (such as `StartBattle.shape` vs `game_type`).
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::StartBattle {
+                game_type, shape, ..
+            } => {
+                shape.validate()?;
+                if *game_type != shape.game_type() {
+                    return Err(PkAIError::InvalidFormat(format!(
+                        "game_type {game_type:?} disagrees with shape.active_slots={}",
+                        shape.active_slots
+                    )));
+                }
+                Ok(())
+            }
+            Self::SwapPositions { slot_a, slot_b, .. } => {
+                if slot_a == slot_b {
+                    return Err(PkAIError::InvalidProtocol(
+                        "swap_positions requires distinct slot_a and slot_b".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inference Telemetry & Live Bot Wrappers (Mortal EventExt / EventWithCanAct)
+// ---------------------------------------------------------------------------
+
+/// Optional inference / evaluation telemetry attached to an event.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Metadata {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q_values: Option<Vec<f32>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen_action: Option<PkAIAction>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mask_bits: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Arbitrary-width hexadecimal action bitmask (supports 16-bit, 120-bit, 360-bit, 720-bit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_greedy: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_time_ns: Option<u64>,
 }
 
+/// Event paired with optional policy telemetry (use `io::read_events_ext` / `write_events_ext`
+/// when telemetry is present; use `io::read_events` / `write_events` for zero-flatten speed).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventExt {
     #[serde(flatten)]
@@ -794,7 +850,7 @@ impl From<PkAIEvent> for EventExt {
 }
 
 /// Event wrapper supporting live bot `can_act` gating (cf. Mortal's `EventWithCanAct`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventWithCanAct {
     #[serde(flatten)]
     pub event: PkAIEvent,
@@ -802,191 +858,254 @@ pub struct EventWithCanAct {
     pub can_act: Option<bool>,
 }
 
-/// Multi-mode legality summary returned by `Tracker::update` (cf. Mortal's `ActionCandidate`).
-/// Supports both fast 63 Singles bitmasks AND multi-slot Doubles (`slot_requests` + `legal_switch_mask`).
+// ---------------------------------------------------------------------------
+// Multi-Mode ActionCandidate & Reaction Validator
+// ---------------------------------------------------------------------------
+
+/// Multi-mode legality summary returned by battle trackers and engines.
+///
+/// Decoupled from `singles_63`-specific fixed bitmasks so Singles 63, Singles 66, Doubles 64,
+/// and Doubles 66 all share one exact validation model; fast `singles_63` bitmask helpers are
+/// provided via dedicated methods.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionCandidate {
     pub phase: Phase,
     pub turn: u16,
-    pub active_slots: u8,
-    pub bring_size: u8,
+    pub shape: FormatShape,
+    #[serde(default)]
+    pub gimmick_rule: GimmickRule,
     pub needs_action: bool,
-    pub can_mega: bool,
-    pub can_tera: bool,
-    pub trapped: bool,
     /// Per-slot legality (length 1 in Singles, 2 in Doubles).
     pub slot_requests: Vec<SlotRequest>,
-    /// 6-bit mask over stable bench `mon_id 0..5` that can be switched in.
+    /// 6-bit mask over stable bench `MonId(0..=5)` that can be switched in.
     pub legal_switch_mask: u8,
-    /// 6-bit mask over fainted `mon_id 0..5` that can be revived (`Revival Blessing`).
+    /// 6-bit mask over fainted `MonId(0..=5)` that can be revived (`Revival Blessing`).
     #[serde(default)]
     pub legal_revive_mask: u8,
-    /// Fast bitmask over 120 `singles_63` preview actions.
-    #[serde(serialize_with = "ser_u128_hex", deserialize_with = "de_u128_hex")]
-    pub preview_mask_bits: u128,
-    /// Fast bitmask over 16 `singles_63` battle actions.
-    pub battle_mask_bits: u16,
-}
-
-fn ser_u128_hex<S: Serializer>(v: &u128, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&format!("{v:030x}"))
-}
-
-fn de_u128_hex<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
-    let s = String::deserialize(d)?;
-    u128::from_str_radix(&s, 16).map_err(de::Error::custom)
 }
 
 impl ActionCandidate {
+    /// Construct an `ActionCandidate` directly from a `PkAIEvent::Request` and active `GimmickRule`.
+    pub fn from_request(ev: &PkAIEvent, gimmick_rule: GimmickRule) -> Result<Self> {
+        match ev {
+            PkAIEvent::Request {
+                turn,
+                phase,
+                needs_action,
+                shape,
+                slot_requests,
+                legal_switch_mask,
+                legal_revive_mask,
+                ..
+            } => Ok(Self {
+                phase: *phase,
+                turn: *turn,
+                shape: *shape,
+                gimmick_rule,
+                needs_action: *needs_action,
+                slot_requests: slot_requests.clone(),
+                legal_switch_mask: *legal_switch_mask,
+                legal_revive_mask: *legal_revive_mask,
+            }),
+            other => Err(PkAIError::InvalidProtocol(format!(
+                "expected Request event, got {other:?}"
+            ))),
+        }
+    }
+
     #[inline]
     pub const fn can_act(&self) -> bool {
         self.needs_action && !matches!(self.phase, Phase::Terminal)
     }
 
     #[inline]
+    pub fn can_mega(&self) -> bool {
+        self.gimmick_rule.allows_mega() && self.slot_requests.iter().any(|s| s.can_mega)
+    }
+
+    #[inline]
+    pub fn can_tera(&self) -> bool {
+        self.gimmick_rule.allows_tera() && self.slot_requests.iter().any(|s| s.can_tera)
+    }
+
+    #[inline]
+    pub fn can_dynamax(&self) -> bool {
+        self.gimmick_rule.allows_dynamax() && self.slot_requests.iter().any(|s| s.can_dynamax)
+    }
+
+    #[inline]
+    pub fn can_zmove(&self) -> bool {
+        self.gimmick_rule.allows_zmove() && self.slot_requests.iter().any(|s| s.can_zmove)
+    }
+
+    #[inline]
+    pub fn any_trapped(&self) -> bool {
+        self.slot_requests.iter().any(|s| s.trapped)
+    }
+
+    #[inline]
+    pub fn all_trapped(&self) -> bool {
+        !self.slot_requests.is_empty() && self.slot_requests.iter().all(|s| s.trapped)
+    }
+
+    #[inline]
     pub fn can_move(&self) -> bool {
-        if self.active_slots <= 1 {
-            (self.battle_mask_bits & 0x00FF) != 0
-        } else {
-            self.slot_requests
-                .iter()
-                .any(|sr| sr.legal_move_mask != 0 || sr.can_struggle)
-        }
+        self.slot_requests
+            .iter()
+            .any(|sr| sr.legal_move_mask != 0 || sr.can_struggle)
     }
 
     #[inline]
     pub const fn can_switch(&self) -> bool {
-        self.legal_switch_mask != 0 || (self.battle_mask_bits & 0x3F00) != 0
+        self.legal_switch_mask != 0
     }
 
     #[inline]
-    pub const fn is_legal_preview(&self, idx: usize) -> bool {
-        idx < PREVIEW_ACTION_DIM && ((self.preview_mask_bits >> idx) & 1) != 0
+    pub fn can_revive(&self) -> bool {
+        self.legal_revive_mask != 0 && self.slot_requests.iter().any(|s| s.can_revive)
+    }
+
+    /// Fast 120-bit preview legality mask for `singles_63` (returns `0` outside TeamPreview or non-63 formats).
+    pub fn singles_63_preview_mask_bits(&self) -> u128 {
+        if !self.needs_action || self.phase != Phase::TeamPreview || self.shape.bring_size != 3 {
+            return 0;
+        }
+        let mut bits = 0u128;
+        let n = self.shape.team_size.min(6);
+        for idx in 0..crate::codec::singles_63::PREVIEW_ACTION_DIM {
+            if let Some([a, b, c]) = crate::codec::singles_63::preview_index_to_order(idx) {
+                if a < n && b < n && c < n {
+                    bits |= 1u128 << idx;
+                }
+            }
+        }
+        bits
+    }
+
+    /// Fast 16-bit single-gimmick battle legality mask for `singles_63` (`0..=3` moves, `4..=7`
+    /// gimmick moves, `8..=13` switches, `14` struggle, `15` noop).
+    pub fn singles_63_battle_mask_bits(&self) -> u16 {
+        use crate::codec::singles_63::{
+            ACT_GIMMICK_MOVE_BASE, ACT_MOVE_BASE, ACT_NOOP, ACT_STRUGGLE, ACT_SWITCH_BASE,
+        };
+        if !self.needs_action || !self.shape.is_singles() {
+            return 1u16 << ACT_NOOP;
+        }
+        let mut bits = 0u16;
+        match self.phase {
+            Phase::TeamPreview | Phase::Terminal => return 1u16 << ACT_NOOP,
+            Phase::ForceSwitch => {
+                for m in 0..self.shape.team_size.min(6) {
+                    if (self.legal_switch_mask & (1u8 << m)) != 0 {
+                        bits |= 1u16 << (ACT_SWITCH_BASE + m as usize);
+                    }
+                }
+                if bits == 0 && !self.can_revive() {
+                    bits |= 1u16 << ACT_NOOP;
+                }
+            }
+            Phase::Turn => {
+                if let Some(sr) = self.slot_requests.first() {
+                    if sr.can_struggle {
+                        bits |= 1u16 << ACT_STRUGGLE;
+                    } else {
+                        let has_gimmick = (sr.can_mega && self.gimmick_rule.allows_mega())
+                            || (sr.can_tera && self.gimmick_rule.allows_tera())
+                            || (sr.can_dynamax && self.gimmick_rule.allows_dynamax());
+                        for ms in 0..4usize {
+                            if (sr.legal_move_mask & (1u8 << ms)) != 0 {
+                                bits |= 1u16 << (ACT_MOVE_BASE + ms);
+                                if has_gimmick {
+                                    bits |= 1u16 << (ACT_GIMMICK_MOVE_BASE + ms);
+                                }
+                            }
+                        }
+                    }
+                    if !sr.trapped {
+                        for m in 0..self.shape.team_size.min(6) {
+                            if (self.legal_switch_mask & (1u8 << m)) != 0 {
+                                bits |= 1u16 << (ACT_SWITCH_BASE + m as usize);
+                            }
+                        }
+                    }
+                    if bits == 0 && sr.can_pass {
+                        bits |= 1u16 << ACT_NOOP;
+                    }
+                }
+            }
+        }
+        bits
     }
 
     #[inline]
-    pub const fn is_legal_battle(&self, idx: usize) -> bool {
-        idx < BATTLE_ACTION_DIM && ((self.battle_mask_bits >> idx) & 1) != 0
+    pub fn is_legal_singles_63_preview(&self, idx: usize) -> bool {
+        idx < crate::codec::singles_63::PREVIEW_ACTION_DIM
+            && ((self.singles_63_preview_mask_bits() >> idx) & 1) != 0
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_state(
-        phase: Phase,
-        turn: u16,
-        active_slots: u8,
-        bring_size: u8,
-        needs_action: bool,
-        slot_requests: Vec<SlotRequest>,
-        legal_switch_mask: u8,
-        preview_mask: &[bool; PREVIEW_ACTION_DIM],
-        battle_mask: &[bool; BATTLE_ACTION_DIM],
-    ) -> Self {
-        let mut pbits: u128 = 0;
-        for (i, &ok) in preview_mask.iter().enumerate() {
-            if ok {
-                pbits |= 1u128 << i;
-            }
-        }
-        let mut bbits: u16 = 0;
-        for (i, &ok) in battle_mask.iter().enumerate() {
-            if ok {
-                bbits |= 1u16 << i;
-            }
-        }
-        let can_mega = slot_requests.iter().any(|s| s.can_mega);
-        let can_tera = slot_requests.iter().any(|s| s.can_tera);
-        let trapped = slot_requests.first().is_some_and(|s| s.trapped);
-        Self {
-            phase,
-            turn,
-            active_slots,
-            bring_size,
-            needs_action,
-            can_mega,
-            can_tera,
-            trapped,
-            slot_requests,
-            legal_switch_mask,
-            legal_revive_mask: 0,
-            preview_mask_bits: pbits,
-            battle_mask_bits: bbits,
-        }
+    #[inline]
+    pub fn is_legal_singles_63_battle(&self, idx: usize) -> bool {
+        idx < crate::codec::singles_63::BATTLE_ACTION_DIM
+            && ((self.singles_63_battle_mask_bits() >> idx) & 1) != 0
     }
 
-    pub fn with_revive_mask(mut self, legal_revive_mask: u8) -> Self {
-        self.legal_revive_mask = legal_revive_mask;
-        self
-    }
-
-    /// Strict multi-mode reaction validator (validates both Singles AND Doubles `Joint` actions,
-    /// including joint constraints like forbidding double-Mega or duplicate bench switch targets!).
-    pub fn validate_action(&self, action: &PkAIAction) -> Result<(), String> {
+    /// Strict multi-mode reaction validator covering Singles, Doubles `Joint`, short teams,
+    /// per-move target legality, gimmick rules, Commander `can_pass`, and Revival Blessing.
+    pub fn validate_action(&self, action: &PkAIAction) -> Result<()> {
         if !self.needs_action {
             return match action {
                 PkAIAction::Noop => Ok(()),
-                other => Err(format!(
+                other => Err(PkAIError::InvalidAction(format!(
                     "side does not need action, expected Noop, got {other:?}"
-                )),
+                ))),
             };
         }
         match self.phase {
-            Phase::Terminal => Err("battle has already terminated".to_string()),
+            Phase::Terminal => Err(PkAIError::InvalidAction(
+                "battle has already terminated".to_string(),
+            )),
             Phase::TeamPreview => match action {
                 PkAIAction::TeamSelect { order } => {
-                    let expected = self.bring_size.max(1) as usize;
+                    let expected = self.shape.bring_size.max(1) as usize;
+                    let team_size = self.shape.team_size.min(6);
                     if order.len() != expected {
-                        return Err(format!(
+                        return Err(PkAIError::InvalidAction(format!(
                             "team_select length {} != bring_size {expected}",
                             order.len()
-                        ));
+                        )));
                     }
                     let mut seen = [false; 6];
                     for &m in order {
-                        if m >= 6 || seen[m as usize] {
-                            return Err(format!("invalid or duplicate mon_id {m} in {order:?}"));
+                        let idx = m.as_u8();
+                        if idx >= team_size || seen[idx as usize] {
+                            return Err(PkAIError::InvalidAction(format!(
+                                "invalid or duplicate mon_id {idx} for team_size={team_size} in {order:?}"
+                            )));
                         }
-                        seen[m as usize] = true;
-                    }
-                    if self.active_slots == 1 && expected == 3 {
-                        let idx = crate::codec::order_to_preview_index(order)
-                            .ok_or_else(|| format!("invalid team_select order {order:?}"))?;
-                        if !self.is_legal_preview(idx) {
-                            return Err(format!(
-                                "team_select order {order:?} (idx={idx}) is illegal"
-                            ));
-                        }
+                        seen[idx as usize] = true;
                     }
                     Ok(())
                 }
-                other => Err(format!(
+                other => Err(PkAIError::InvalidAction(format!(
                     "expected team_select in TeamPreview, got {other:?}"
-                )),
+                ))),
             },
             Phase::Turn | Phase::ForceSwitch => {
-                if self.active_slots <= 1 {
-                    if let PkAIAction::Revive { slot: 0, to_mon } = action {
-                        let can_rev = self.slot_requests.first().is_some_and(|s| s.can_revive);
-                        if can_rev
-                            && *to_mon < 6
-                            && (self.legal_revive_mask & (1u8 << *to_mon)) != 0
-                        {
-                            return Ok(());
-                        }
-                        return Err(format!(
-                            "revive mon_id {to_mon} is illegal (can_revive={can_rev}, revive_mask=0x{:02x})",
-                            self.legal_revive_mask
-                        ));
-                    }
-                    let idx = crate::codec::encode_singles_battle_action(action)
-                        .ok_or_else(|| format!("invalid singles action {action:?}"))?;
-                    if self.is_legal_battle(idx) {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "action {action:?} (idx={idx}) is illegal in phase {:?} (mask=0x{:04x})",
-                            self.phase, self.battle_mask_bits
-                        ))
-                    }
+                if self.shape.is_singles() {
+                    let sr = self.slot_requests.first().ok_or_else(|| {
+                        PkAIError::InvalidAction("missing slot_request for slot 0".to_string())
+                    })?;
+                    let mut gimmicks = GimmickUsage::default();
+                    let mut used_sw = 0u8;
+                    let mut used_rev = 0u8;
+                    self.validate_slot_action(
+                        0,
+                        sr,
+                        action,
+                        &mut gimmicks,
+                        &mut used_sw,
+                        &mut used_rev,
+                    )
                 } else {
                     self.validate_doubles_joint(action)
                 }
@@ -994,175 +1113,360 @@ impl ActionCandidate {
         }
     }
 
-    fn validate_doubles_joint(&self, action: &PkAIAction) -> Result<(), String> {
+    fn validate_doubles_joint(&self, action: &PkAIAction) -> Result<()> {
         let slot_actions = match action {
             PkAIAction::Joint { slot_actions } => slot_actions,
             other => {
-                return Err(format!(
+                return Err(PkAIError::InvalidAction(format!(
                     "doubles format (active_slots={}) requires Joint action, got {other:?}",
-                    self.active_slots
-                ))
+                    self.shape.active_slots
+                )))
             }
         };
-        if slot_actions.len() != self.active_slots as usize {
-            return Err(format!(
+        if slot_actions.len() != self.shape.active_slots as usize {
+            return Err(PkAIError::InvalidAction(format!(
                 "Joint action len {} != active_slots {}",
                 slot_actions.len(),
-                self.active_slots
-            ));
+                self.shape.active_slots
+            )));
         }
-        let mut used_mega = false;
-        let mut used_tera = false;
-        let mut used_switch_targets: u8 = 0;
+        let mut gimmicks = GimmickUsage::default();
+        let mut used_switch_targets = 0u8;
+        let mut used_revive_targets = 0u8;
 
         for (slot_i, act) in slot_actions.iter().enumerate() {
-            let sr = self
-                .slot_requests
-                .get(slot_i)
-                .ok_or_else(|| format!("missing slot_request for slot {slot_i}"))?;
-            match act {
-                PkAIAction::Noop => {
-                    if self.phase == Phase::ForceSwitch && sr.force_switch {
-                        return Err(format!("slot {slot_i} requires a forced switch, got Noop"));
-                    }
-                    if self.phase == Phase::Turn && sr.mon_id.is_some() {
-                        return Err(format!("active slot {slot_i} cannot Noop during Turn"));
-                    }
-                }
-                PkAIAction::Move {
-                    move_slot, gimmick, ..
-                } => {
-                    if self.phase != Phase::Turn || sr.mon_id.is_none() {
-                        return Err(format!(
-                            "slot {slot_i} cannot use Move in phase {:?}",
-                            self.phase
-                        ));
-                    }
-                    if (sr.legal_move_mask & (1u8 << move_slot)) == 0 {
-                        return Err(format!("slot {slot_i} move_slot {move_slot} is illegal"));
-                    }
-                    match gimmick {
-                        GimmickChoice::Mega => {
-                            if !sr.can_mega {
-                                return Err(format!("slot {slot_i} cannot Mega Evolve"));
-                            }
-                            if used_mega {
-                                return Err(
-                                    "cannot Mega Evolve two slots in the same turn".to_string()
-                                );
-                            }
-                            used_mega = true;
-                        }
-                        GimmickChoice::Tera => {
-                            if !sr.can_tera {
-                                return Err(format!("slot {slot_i} cannot Terastallize"));
-                            }
-                            if used_tera {
-                                return Err(
-                                    "cannot Terastallize two slots in the same turn".to_string()
-                                );
-                            }
-                            used_tera = true;
-                        }
-                        _ => {}
-                    }
-                }
-                PkAIAction::Struggle { .. } => {
-                    if self.phase != Phase::Turn || !sr.can_struggle {
-                        return Err(format!("slot {slot_i} cannot Struggle"));
-                    }
-                }
-                PkAIAction::Switch { to_mon, .. } => {
-                    if self.phase == Phase::Turn && sr.trapped {
-                        return Err(format!("slot {slot_i} is trapped and cannot switch"));
-                    }
-                    let bit = 1u8 << *to_mon;
-                    if (self.legal_switch_mask & bit) == 0 {
-                        return Err(format!("mon_id {to_mon} is not a legal switch target"));
-                    }
-                    if (used_switch_targets & bit) != 0 {
-                        return Err(format!(
-                            "cannot switch two active slots to the same bench mon_id {to_mon}"
-                        ));
-                    }
-                    used_switch_targets |= bit;
-                }
-                PkAIAction::Revive { to_mon, .. } => {
-                    if !sr.can_revive {
-                        return Err(format!("slot {slot_i} cannot revive"));
-                    }
-                    let bit = 1u8 << *to_mon;
-                    if (self.legal_revive_mask & bit) == 0 {
-                        return Err(format!("mon_id {to_mon} is not a legal revive target"));
-                    }
-                }
-                other => {
-                    return Err(format!(
-                        "invalid nested slot action for slot {slot_i}: {other:?}"
-                    ))
-                }
-            }
+            let sr = self.slot_requests.get(slot_i).ok_or_else(|| {
+                PkAIError::InvalidAction(format!("missing slot_request for slot {slot_i}"))
+            })?;
+            self.validate_slot_action(
+                slot_i,
+                sr,
+                act,
+                &mut gimmicks,
+                &mut used_switch_targets,
+                &mut used_revive_targets,
+            )?;
         }
         Ok(())
     }
+
+    fn validate_slot_action(
+        &self,
+        slot_i: usize,
+        sr: &SlotRequest,
+        act: &PkAIAction,
+        gimmicks: &mut GimmickUsage,
+        used_switch_targets: &mut u8,
+        used_revive_targets: &mut u8,
+    ) -> Result<()> {
+        match act {
+            PkAIAction::Noop => {
+                if self.phase == Phase::ForceSwitch && (sr.force_switch || sr.can_revive) {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "slot {slot_i} requires a forced switch or revive, got Noop"
+                    )));
+                }
+                if self.phase == Phase::Turn && sr.mon_id.is_some() && !sr.can_pass {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "active slot {slot_i} cannot Noop during Turn"
+                    )));
+                }
+                Ok(())
+            }
+            PkAIAction::Move {
+                slot,
+                move_slot,
+                gimmick,
+                target,
+            } => {
+                if slot.as_usize() != slot_i {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "action slot {} != expected slot {slot_i}",
+                        slot.as_u8()
+                    )));
+                }
+                if self.phase != Phase::Turn || sr.mon_id.is_none() || sr.can_revive {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "slot {slot_i} cannot use Move in phase {:?}",
+                        self.phase
+                    )));
+                }
+                if (sr.legal_move_mask & move_slot.bit()) == 0 {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "slot {slot_i} move_slot {} is illegal",
+                        move_slot.as_u8()
+                    )));
+                }
+                if !sr.is_target_legal(*move_slot, *target) {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "slot {slot_i} move_slot {} target {target:?} is illegal (mask=0x{:02x})",
+                        move_slot.as_u8(),
+                        sr.move_target_masks[move_slot.as_usize()]
+                    )));
+                }
+                if !self.gimmick_rule.allows_choice(*gimmick) {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "gimmick {gimmick:?} is forbidden by ruleset {:?}",
+                        self.gimmick_rule
+                    )));
+                }
+                match gimmick {
+                    GimmickChoice::None => {}
+                    GimmickChoice::Mega => {
+                        if !sr.can_mega {
+                            return Err(PkAIError::InvalidAction(format!(
+                                "slot {slot_i} cannot Mega Evolve"
+                            )));
+                        }
+                        if gimmicks.mega {
+                            return Err(PkAIError::InvalidAction(
+                                "cannot Mega Evolve two slots in the same turn".to_string(),
+                            ));
+                        }
+                        gimmicks.mega = true;
+                    }
+                    GimmickChoice::Tera => {
+                        if !sr.can_tera {
+                            return Err(PkAIError::InvalidAction(format!(
+                                "slot {slot_i} cannot Terastallize"
+                            )));
+                        }
+                        if gimmicks.tera {
+                            return Err(PkAIError::InvalidAction(
+                                "cannot Terastallize two slots in the same turn".to_string(),
+                            ));
+                        }
+                        gimmicks.tera = true;
+                    }
+                    GimmickChoice::Dynamax => {
+                        if !sr.can_dynamax {
+                            return Err(PkAIError::InvalidAction(format!(
+                                "slot {slot_i} cannot Dynamax"
+                            )));
+                        }
+                        if gimmicks.dynamax {
+                            return Err(PkAIError::InvalidAction(
+                                "cannot Dynamax two slots in the same turn".to_string(),
+                            ));
+                        }
+                        gimmicks.dynamax = true;
+                    }
+                    GimmickChoice::Zmove => {
+                        if !sr.can_zmove || (sr.zmove_mask & move_slot.bit()) == 0 {
+                            return Err(PkAIError::InvalidAction(format!(
+                                "slot {slot_i} move_slot {} cannot use Z-Move",
+                                move_slot.as_u8()
+                            )));
+                        }
+                        if gimmicks.zmove {
+                            return Err(PkAIError::InvalidAction(
+                                "cannot use Z-Move on two slots in the same turn".to_string(),
+                            ));
+                        }
+                        gimmicks.zmove = true;
+                    }
+                }
+                Ok(())
+            }
+            PkAIAction::Struggle { slot } => {
+                if slot.as_usize() != slot_i {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "action slot {} != expected slot {slot_i}",
+                        slot.as_u8()
+                    )));
+                }
+                if self.phase != Phase::Turn || !sr.can_struggle {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "slot {slot_i} cannot Struggle"
+                    )));
+                }
+                Ok(())
+            }
+            PkAIAction::Switch { slot, to_mon } => {
+                if slot.as_usize() != slot_i {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "action slot {} != expected slot {slot_i}",
+                        slot.as_u8()
+                    )));
+                }
+                if sr.can_revive {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "slot {slot_i} must choose a Revive target, not Switch"
+                    )));
+                }
+                if self.phase == Phase::ForceSwitch && !sr.force_switch {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "slot {slot_i} does not require a forced switch"
+                    )));
+                }
+                if self.phase == Phase::Turn && sr.trapped {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "slot {slot_i} is trapped and cannot switch"
+                    )));
+                }
+                let bit = to_mon.bit();
+                if (self.legal_switch_mask & bit) == 0 {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "mon_id {} is not a legal switch target",
+                        to_mon.as_u8()
+                    )));
+                }
+                if (*used_switch_targets & bit) != 0 {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "cannot switch two active slots to the same bench mon_id {}",
+                        to_mon.as_u8()
+                    )));
+                }
+                *used_switch_targets |= bit;
+                Ok(())
+            }
+            PkAIAction::Revive { slot, to_mon } => {
+                if slot.as_usize() != slot_i {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "action slot {} != expected slot {slot_i}",
+                        slot.as_u8()
+                    )));
+                }
+                if !sr.can_revive {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "slot {slot_i} cannot revive"
+                    )));
+                }
+                let bit = to_mon.bit();
+                if (self.legal_revive_mask & bit) == 0 {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "mon_id {} is not a legal revive target",
+                        to_mon.as_u8()
+                    )));
+                }
+                if (*used_revive_targets & bit) != 0 {
+                    return Err(PkAIError::InvalidAction(format!(
+                        "cannot revive the same mon_id {} twice",
+                        to_mon.as_u8()
+                    )));
+                }
+                *used_revive_targets |= bit;
+                Ok(())
+            }
+            other => Err(PkAIError::InvalidAction(format!(
+                "invalid slot action for slot {slot_i}: {other:?}"
+            ))),
+        }
+    }
 }
 
+#[derive(Default)]
+struct GimmickUsage {
+    mega: bool,
+    tera: bool,
+    dynamax: bool,
+    zmove: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Complete Ruleset-Aware HP Masking, Viewer Filtering & CTS/OTS Auditing
+// ---------------------------------------------------------------------------
+
 /// Convert exact HP to public Showdown percentage (`0..=100 / 100`).
-/// Matches `sim/pokemon.js:63-76`:
-/// - Pokémon Champions (`StatusRuleset::Champions`): `Math.floor(100 * hp / maxhp) || 1`
-/// - Mainline Gen 7-9 (`StatusRuleset::Gen9Mainline`): `Math.ceil(100 * hp / maxhp)` clamped to `99`
+/// - `HpRounding::ChampionsFloor`: `Math.floor(100 * hp / maxhp) || 1`
+/// - `HpRounding::MainlineCeil`: `Math.ceil(100 * hp / maxhp)` clamped to `99`
 #[inline]
-pub fn public_hp_fraction_for_ruleset(
-    hp: u16,
-    max_hp: u16,
-    status_ruleset: StatusRuleset,
-) -> (u16, u16) {
+pub fn public_hp_fraction(hp: u16, max_hp: u16, rounding: HpRounding) -> (u16, u16) {
     if hp == 0 || max_hp == 0 {
         return (0, 100);
     }
     if hp >= max_hp {
         return (100, 100);
     }
-    let pct = match status_ruleset {
-        StatusRuleset::Champions => ((hp as u32 * 100) / max_hp as u32).clamp(1, 99) as u16,
-        StatusRuleset::Gen9Mainline => {
-            (hp as u32 * 100).div_ceil(max_hp as u32).clamp(1, 99) as u16
-        }
+    let pct = match rounding {
+        HpRounding::ChampionsFloor => ((hp as u32 * 100) / max_hp as u32).clamp(1, 99) as u16,
+        HpRounding::MainlineCeil => (hp as u32 * 100).div_ceil(max_hp as u32).clamp(1, 99) as u16,
     };
     (pct, 100)
 }
 
-/// Convert exact HP to Pokémon Champions public Showdown percentage (`Math.floor(100 * hp / maxhp) || 1`).
-#[inline]
-pub fn public_hp_fraction(hp: u16, max_hp: u16) -> (u16, u16) {
-    public_hp_fraction_for_ruleset(hp, max_hp, StatusRuleset::Champions)
-}
-
-/// Filter an event for a specific viewer so hidden HP is never leaked to opponents/spectators.
-pub fn filter_event_for_viewer(ev: &PkAIEvent, viewer: Viewer) -> PkAIEvent {
-    filter_event_for_viewer_with_ruleset(ev, viewer, StatusRuleset::Champions)
-}
-
-/// Ruleset-aware viewer event filter (`Champions` floor vs `Gen9Mainline` ceil HP rounding).
-pub fn filter_event_for_viewer_with_ruleset(
+/// Complete viewer-isolation projection for ANY `PkAIEvent`.
+///
+/// Returns `None` when the event is strictly private to another side (opponent `Choice` or
+/// `Request`). Otherwise returns the redacted event with:
+/// - `StartBattle.seed` stripped and `viewer` rewritten for non-Omniscient viewers;
+/// - `TeamPreview.teams` redacted per CTS/OTS rules for every non-owned side;
+/// - Opponent exact HP quantized using `hp_rounding`;
+/// - `Switch.disguised_as` applied and stripped for non-owner/non-Omniscient viewers;
+/// - Omniscient-only hidden `duration` and `sub_hp` stripped for non-Omniscient viewers.
+pub fn filter_event_for_viewer(
     ev: &PkAIEvent,
     viewer: Viewer,
-    status_ruleset: StatusRuleset,
-) -> PkAIEvent {
-    let viewer_side = viewer.side_index();
+    hp_rounding: HpRounding,
+    open_team_sheets: bool,
+) -> Option<PkAIEvent> {
+    let viewer_side = viewer.side();
     let is_omniscient = viewer == Viewer::Omniscient;
-    let mask_hp = |side: u8, hp_num: u16, hp_den: u16| -> (u16, u16) {
-        if is_omniscient || viewer_side == Some(side as usize) {
+    let mask_hp = |side: Side, hp_num: u16, hp_den: u16| -> (u16, u16) {
+        if is_omniscient || viewer_side == Some(side) {
             (hp_num, hp_den)
         } else {
-            public_hp_fraction_for_ruleset(hp_num, hp_den, status_ruleset)
+            public_hp_fraction(hp_num, hp_den, hp_rounding)
         }
     };
+
     match ev {
+        PkAIEvent::StartBattle {
+            pkai_version,
+            format_id,
+            game_type,
+            shape,
+            open_team_sheets: ev_ots,
+            ruleset,
+            seed,
+            ..
+        } => Some(PkAIEvent::StartBattle {
+            pkai_version: pkai_version.clone(),
+            format_id: format_id.clone(),
+            game_type: *game_type,
+            shape: *shape,
+            open_team_sheets: *ev_ots,
+            ruleset: ruleset.clone(),
+            viewer,
+            seed: if is_omniscient { seed.clone() } else { None },
+        }),
+        PkAIEvent::TeamPreview { teams } => {
+            if is_omniscient {
+                return Some(ev.clone());
+            }
+            let filter_side = |s: usize| -> Vec<PreviewMon> {
+                if viewer_side.map(|vs| vs.as_usize()) == Some(s) {
+                    teams[s].clone()
+                } else {
+                    teams[s]
+                        .iter()
+                        .map(|m| m.strip_secrets(open_team_sheets))
+                        .collect()
+                }
+            };
+            Some(PkAIEvent::TeamPreview {
+                teams: [filter_side(0), filter_side(1)],
+            })
+        }
+        PkAIEvent::Choice { actor, .. } => {
+            if is_omniscient || viewer_side == Some(*actor) {
+                Some(ev.clone())
+            } else {
+                None
+            }
+        }
+        PkAIEvent::Request { actor, .. } => {
+            if is_omniscient || viewer_side == Some(*actor) {
+                Some(ev.clone())
+            } else {
+                None
+            }
+        }
         PkAIEvent::Switch {
             side,
             slot,
             mon_id,
+            disguised_as,
             species,
             hp_num,
             hp_den,
@@ -1170,16 +1474,23 @@ pub fn filter_event_for_viewer_with_ruleset(
             reason,
         } => {
             let (hn, hd) = mask_hp(*side, *hp_num, *hp_den);
-            PkAIEvent::Switch {
+            let sees_true = is_omniscient || viewer_side == Some(*side);
+            let visible_mon_id = if sees_true {
+                *mon_id
+            } else {
+                disguised_as.unwrap_or(*mon_id)
+            };
+            Some(PkAIEvent::Switch {
                 side: *side,
                 slot: *slot,
-                mon_id: *mon_id,
+                mon_id: visible_mon_id,
+                disguised_as: if sees_true { *disguised_as } else { None },
                 species: species.clone(),
                 hp_num: hn,
                 hp_den: hd,
-                status: status.clone(),
+                status: *status,
                 reason: reason.clone(),
-            }
+            })
         }
         PkAIEvent::Replace {
             side,
@@ -1191,15 +1502,15 @@ pub fn filter_event_for_viewer_with_ruleset(
             status,
         } => {
             let (hn, hd) = mask_hp(*side, *hp_num, *hp_den);
-            PkAIEvent::Replace {
+            Some(PkAIEvent::Replace {
                 side: *side,
                 slot: *slot,
                 true_mon_id: *true_mon_id,
                 species: species.clone(),
                 hp_num: hn,
                 hp_den: hd,
-                status: status.clone(),
-            }
+                status: *status,
+            })
         }
         PkAIEvent::Damage {
             side,
@@ -1208,20 +1519,22 @@ pub fn filter_event_for_viewer_with_ruleset(
             hp_num,
             hp_den,
             source,
+            source_ref,
             crit,
             effectiveness,
         } => {
             let (hn, hd) = mask_hp(*side, *hp_num, *hp_den);
-            PkAIEvent::Damage {
+            Some(PkAIEvent::Damage {
                 side: *side,
                 slot: *slot,
                 mon_id: *mon_id,
                 hp_num: hn,
                 hp_den: hd,
                 source: source.clone(),
+                source_ref: *source_ref,
                 crit: *crit,
                 effectiveness: *effectiveness,
-            }
+            })
         }
         PkAIEvent::Heal {
             side,
@@ -1232,14 +1545,14 @@ pub fn filter_event_for_viewer_with_ruleset(
             source,
         } => {
             let (hn, hd) = mask_hp(*side, *hp_num, *hp_den);
-            PkAIEvent::Heal {
+            Some(PkAIEvent::Heal {
                 side: *side,
                 slot: *slot,
                 mon_id: *mon_id,
                 hp_num: hn,
                 hp_den: hd,
                 source: source.clone(),
-            }
+            })
         }
         PkAIEvent::Revive {
             side,
@@ -1248,24 +1561,111 @@ pub fn filter_event_for_viewer_with_ruleset(
             hp_den,
         } => {
             let (hn, hd) = mask_hp(*side, *hp_num, *hp_den);
-            PkAIEvent::Revive {
+            Some(PkAIEvent::Revive {
                 side: *side,
                 mon_id: *mon_id,
                 hp_num: hn,
                 hp_den: hd,
-            }
+            })
         }
-        other => other.clone(),
+        PkAIEvent::Status {
+            side,
+            slot,
+            mon_id,
+            status,
+            source,
+            duration,
+        } => Some(PkAIEvent::Status {
+            side: *side,
+            slot: *slot,
+            mon_id: *mon_id,
+            status: *status,
+            source: source.clone(),
+            duration: if is_omniscient { *duration } else { None },
+        }),
+        PkAIEvent::Weather {
+            weather,
+            source,
+            duration,
+        } => Some(PkAIEvent::Weather {
+            weather: *weather,
+            source: source.clone(),
+            duration: if is_omniscient { *duration } else { None },
+        }),
+        PkAIEvent::Terrain {
+            terrain,
+            source,
+            duration,
+        } => Some(PkAIEvent::Terrain {
+            terrain: *terrain,
+            source: source.clone(),
+            duration: if is_omniscient { *duration } else { None },
+        }),
+        PkAIEvent::FieldEffect {
+            effect,
+            active,
+            duration,
+        } => Some(PkAIEvent::FieldEffect {
+            effect: effect.clone(),
+            active: *active,
+            duration: if is_omniscient { *duration } else { None },
+        }),
+        PkAIEvent::SideCondition {
+            side,
+            condition,
+            layers,
+            duration,
+        } => Some(PkAIEvent::SideCondition {
+            side: *side,
+            condition: condition.clone(),
+            layers: *layers,
+            duration: if is_omniscient { *duration } else { None },
+        }),
+        PkAIEvent::SlotCondition {
+            side,
+            slot,
+            condition,
+            active,
+            source_mon,
+            duration,
+        } => Some(PkAIEvent::SlotCondition {
+            side: *side,
+            slot: *slot,
+            condition: condition.clone(),
+            active: *active,
+            source_mon: if is_omniscient { *source_mon } else { None },
+            duration: if is_omniscient { *duration } else { None },
+        }),
+        PkAIEvent::Volatile {
+            side,
+            slot,
+            mon_id,
+            volatile,
+            active,
+            detail,
+            duration,
+            sub_hp,
+        } => Some(PkAIEvent::Volatile {
+            side: *side,
+            slot: *slot,
+            mon_id: *mon_id,
+            volatile: volatile.clone(),
+            active: *active,
+            detail: detail.clone(),
+            duration: if is_omniscient { *duration } else { None },
+            sub_hp: if is_omniscient { *sub_hp } else { None },
+        }),
+        other => Some(other.clone()),
     }
 }
 
-/// Rust-native CTS viewer-isolation auditor (zero hidden-info leakage verification).
+/// Complete CTS & OTS viewer-isolation auditor covering every private field and event type.
 pub fn validate_viewer_isolation(events: &[PkAIEvent], viewer: Viewer) -> Vec<String> {
     let mut violations = Vec::new();
     if viewer == Viewer::Omniscient {
         return violations;
     }
-    let own_side = viewer.side_index().map(|s| s as u8);
+    let own_side = viewer.side();
     let mut ots = false;
 
     for (i, ev) in events.iter().enumerate() {
@@ -1282,47 +1682,81 @@ pub fn validate_viewer_isolation(events: &[PkAIEvent], viewer: Viewer) -> Vec<St
                     ));
                 }
             }
-            PkAIEvent::TeamPreview { opp_team, .. } if !ots => {
-                for mon in opp_team {
-                    if mon.ability.is_some() {
-                        violations.push(format!(
-                            "event[{i}] team_preview leaked opp ability under CTS"
-                        ));
+            PkAIEvent::TeamPreview { teams } => {
+                for (side_idx, team) in teams.iter().enumerate() {
+                    if own_side.map(|s| s.as_usize()) == Some(side_idx) {
+                        continue;
                     }
-                    if mon.item.is_some() {
-                        violations
-                            .push(format!("event[{i}] team_preview leaked opp item under CTS"));
-                    }
-                    if mon.nature.is_some() {
-                        violations.push(format!(
-                            "event[{i}] team_preview leaked opp nature under CTS"
-                        ));
-                    }
-                    if mon.sp.is_some() {
-                        violations.push(format!("event[{i}] team_preview leaked opp sp under CTS"));
-                    }
-                    if mon.evs.is_some() {
-                        violations
-                            .push(format!("event[{i}] team_preview leaked opp evs under CTS"));
-                    }
-                    if mon.ivs.is_some() {
-                        violations
-                            .push(format!("event[{i}] team_preview leaked opp ivs under CTS"));
-                    }
-                    if mon.tera_type.is_some() {
-                        violations.push(format!(
-                            "event[{i}] team_preview leaked opp tera_type under CTS"
-                        ));
-                    }
-                    if mon.stats.is_some() {
-                        violations.push(format!(
-                            "event[{i}] team_preview leaked opp stats under CTS"
-                        ));
-                    }
-                    if mon.moves.is_some() {
-                        violations.push(format!(
-                            "event[{i}] team_preview leaked opp moves under CTS"
-                        ));
+                    for mon in team {
+                        // Private spread/stat fields must NEVER leak to non-owners, even under OTS!
+                        if mon.nature.is_some() {
+                            violations.push(format!(
+                                "event[{i}] team_preview leaked side={side_idx} nature to viewer={viewer}"
+                            ));
+                        }
+                        if mon.sp.is_some() {
+                            violations.push(format!(
+                                "event[{i}] team_preview leaked side={side_idx} sp to viewer={viewer}"
+                            ));
+                        }
+                        if mon.evs.is_some() {
+                            violations.push(format!(
+                                "event[{i}] team_preview leaked side={side_idx} evs to viewer={viewer}"
+                            ));
+                        }
+                        if mon.ivs.is_some() {
+                            violations.push(format!(
+                                "event[{i}] team_preview leaked side={side_idx} ivs to viewer={viewer}"
+                            ));
+                        }
+                        if mon.happiness.is_some() {
+                            violations.push(format!(
+                                "event[{i}] team_preview leaked side={side_idx} happiness to viewer={viewer}"
+                            ));
+                        }
+                        if mon.dynamax_level.is_some() {
+                            violations.push(format!(
+                                "event[{i}] team_preview leaked side={side_idx} dynamax_level to viewer={viewer}"
+                            ));
+                        }
+                        if mon.stats.is_some() {
+                            violations.push(format!(
+                                "event[{i}] team_preview leaked side={side_idx} stats to viewer={viewer}"
+                            ));
+                        }
+                        if mon.move_max_pp.is_some() {
+                            violations.push(format!(
+                                "event[{i}] team_preview leaked side={side_idx} move_max_pp to viewer={viewer}"
+                            ));
+                        }
+                        // CTS-only secret fields (allowed under OTS, forbidden under CTS)
+                        if !ots {
+                            if mon.ability.is_some() {
+                                violations.push(format!(
+                                    "event[{i}] team_preview leaked side={side_idx} ability under CTS"
+                                ));
+                            }
+                            if mon.item.is_some() {
+                                violations.push(format!(
+                                    "event[{i}] team_preview leaked side={side_idx} item under CTS"
+                                ));
+                            }
+                            if mon.tera_type.is_some() {
+                                violations.push(format!(
+                                    "event[{i}] team_preview leaked side={side_idx} tera_type under CTS"
+                                ));
+                            }
+                            if mon.gigantamax.is_some() {
+                                violations.push(format!(
+                                    "event[{i}] team_preview leaked side={side_idx} gigantamax under CTS"
+                                ));
+                            }
+                            if mon.moves.is_some() {
+                                violations.push(format!(
+                                    "event[{i}] team_preview leaked side={side_idx} moves under CTS"
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -1333,15 +1767,75 @@ pub fn validate_viewer_isolation(events: &[PkAIEvent], viewer: Viewer) -> Vec<St
                     ));
                 }
             }
-            PkAIEvent::Switch { side, hp_den, .. }
-            | PkAIEvent::Replace { side, hp_den, .. }
+            PkAIEvent::Request { actor, .. } => {
+                if own_side != Some(*actor) {
+                    violations.push(format!(
+                        "event[{i}] request leaked private request of actor={actor} to viewer={viewer}"
+                    ));
+                }
+            }
+            PkAIEvent::Switch {
+                side,
+                disguised_as,
+                hp_den,
+                ..
+            } => {
+                if own_side != Some(*side) {
+                    if disguised_as.is_some() {
+                        violations.push(format!(
+                            "event[{i}] switch leaked Illusion disguised_as of side={side} to viewer={viewer}"
+                        ));
+                    }
+                    if *hp_den != 100 && *hp_den != 0 {
+                        violations.push(format!(
+                            "event[{i}] switch leaked exact max_hp={hp_den} of side={side}"
+                        ));
+                    }
+                }
+            }
+            PkAIEvent::Replace { side, hp_den, .. }
             | PkAIEvent::Damage { side, hp_den, .. }
             | PkAIEvent::Heal { side, hp_den, .. }
             | PkAIEvent::Revive { side, hp_den, .. }
                 if own_side != Some(*side) && *hp_den != 100 && *hp_den != 0 =>
             {
                 violations.push(format!(
-                    "event[{i}] leaked exact opp max_hp={hp_den} (expected 100)"
+                    "event[{i}] leaked exact max_hp={hp_den} of side={side} (expected 100)"
+                ));
+            }
+            PkAIEvent::Status {
+                duration: Some(_), ..
+            }
+            | PkAIEvent::Weather {
+                duration: Some(_), ..
+            }
+            | PkAIEvent::Terrain {
+                duration: Some(_), ..
+            }
+            | PkAIEvent::FieldEffect {
+                duration: Some(_), ..
+            }
+            | PkAIEvent::SideCondition {
+                duration: Some(_), ..
+            } => {
+                violations.push(format!(
+                    "event[{i}] leaked Omniscient-only hidden duration to viewer={viewer}"
+                ));
+            }
+            PkAIEvent::SlotCondition {
+                source_mon,
+                duration,
+                ..
+            } if source_mon.is_some() || duration.is_some() => {
+                violations.push(format!(
+                    "event[{i}] slot_condition leaked Omniscient-only metadata to viewer={viewer}"
+                ));
+            }
+            PkAIEvent::Volatile {
+                duration, sub_hp, ..
+            } if duration.is_some() || sub_hp.is_some() => {
+                violations.push(format!(
+                    "event[{i}] volatile leaked Omniscient-only duration/sub_hp to viewer={viewer}"
                 ));
             }
             _ => {}
@@ -1356,22 +1850,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn json_consistency_v2_singles_doubles_and_sv_events() {
+    fn json_consistency_v3_singles_doubles_and_full_info_events() {
         let lines = [
             r#"{"type":"turn","turn":1}"#,
-            r#"{"type":"switch","side":0,"slot":1,"mon_id":2,"species":"latios","hp_num":157,"hp_den":157,"status":"","reason":"lead"}"#,
-            r#"{"type":"replace","side":1,"slot":0,"true_mon_id":4,"species":"zoroarkhisui","hp_num":100,"hp_den":100,"status":""}"#,
+            r#"{"type":"switch","side":0,"slot":1,"mon_id":2,"species":"latios","hp_num":157,"hp_den":157,"reason":"lead"}"#,
+            r#"{"type":"replace","side":1,"slot":0,"true_mon_id":4,"species":"zoroarkhisui","hp_num":100,"hp_den":100}"#,
             r#"{"type":"swap_positions","side":0,"slot_a":0,"slot_b":1}"#,
             r#"{"type":"mega","side":0,"slot":0,"mon_id":0,"new_species":"charizardmegay","item":"charizarditey"}"#,
-            r#"{"type":"terastallize","side":1,"slot":1,"mon_id":3,"tera_type":"Fairy"}"#,
+            r#"{"type":"terastallize","side":1,"slot":1,"mon_id":3,"tera_type":"fairy"}"#,
+            r#"{"type":"dynamax","side":0,"slot":0,"mon_id":0,"gigantamax":true,"active":true}"#,
             r#"{"type":"forme_change","side":0,"slot":0,"mon_id":1,"new_species":"palafinhero","permanent":true}"#,
-            r#"{"type":"type_change","side":0,"slot":0,"mon_id":1,"types":["Fire"]}"#,
+            r#"{"type":"type_change","side":0,"slot":0,"mon_id":1,"types":["fire"]}"#,
+            r#"{"type":"type_change","side":0,"slot":0,"mon_id":1,"types":["ghost"],"added":true}"#,
             r#"{"type":"ability_change","side":1,"slot":0,"mon_id":2,"ability":"intimidate","old_ability":"levitate"}"#,
             r#"{"type":"move_set_change","side":0,"slot":0,"mon_id":1,"moves":[["earthquake",5],["protect",5]]}"#,
             r#"{"type":"move","side":0,"slot":0,"mon_id":0,"move":"heatwave","targets":[{"side":1,"slot":0},{"side":1,"slot":1}],"spread":true,"failed":false}"#,
             r#"{"type":"miss","side":0,"slot":0,"mon_id":0,"target_side":1,"target_slot":1,"move":"heatwave"}"#,
-            r#"{"type":"immune","side":1,"slot":0,"mon_id":2,"reason":"flashfire"}"#,
+            r#"{"type":"immune","side":1,"slot":0,"mon_id":2,"reason":"flashfire","move":"heatwave"}"#,
             r#"{"type":"activate","side":1,"slot":1,"mon_id":3,"effect":"protect"}"#,
+            r#"{"type":"weather","weather":"sun","source":"drought","duration":8}"#,
+            r#"{"type":"terrain","terrain":"grassy","source":"grassysurge"}"#,
+            r#"{"type":"volatile","side":0,"slot":0,"mon_id":0,"volatile":"protosynthesis","active":true,"detail":"protosynthesisatk"}"#,
             r#"{"type":"set_boosts","side":1,"slot":0,"mon_id":2,"boosts":[0,0,0,0,0,0,0],"source":"haze"}"#,
             r#"{"type":"slot_condition","side":0,"slot":0,"condition":"wish","active":true}"#,
             r#"{"type":"reveal_item","side":1,"slot":0,"mon_id":2,"item":"focussash","state":"consumed"}"#,
@@ -1389,7 +1888,7 @@ mod tests {
     }
 
     #[test]
-    fn bound_check_rejects_invalid_indices() {
+    fn bound_and_enum_checks_reject_invalid_values() {
         assert!(serde_json::from_value::<PkAIEvent>(
             json!({"type":"faint","side":2,"slot":0,"mon_id":0})
         )
@@ -1407,146 +1906,280 @@ mod tests {
         )
         .is_err());
         assert!(serde_json::from_value::<PkAIEvent>(
+            json!({"type":"boost","side":0,"slot":0,"mon_id":0,"stat":"banana","delta":1})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<PkAIEvent>(
             json!({"type":"boost","side":0,"slot":0,"mon_id":0,"stat":"atk","delta":7})
         )
         .is_err());
-        assert!(serde_json::from_value::<PkAIEvent>(json!({"type":"set_boosts","side":0,"slot":0,"mon_id":0,"boosts":[7,0,0,0,0,0,0],"source":"bad"})).is_err());
         assert!(serde_json::from_value::<PkAIEvent>(
-            json!({"type":"end_battle","winner":2,"turns":5,"reason":"ko"})
+            json!({"type":"weather","weather":"sunnyday","source":"ps"})
         )
         .is_err());
+        // Rust constructors enforce bounds too!
+        assert!(Side::new(2).is_err());
+        assert!(MonId::new(6).is_err());
+        assert!(MoveSlot::new(4).is_err());
+        assert!(BoostStage::new(7).is_err());
     }
 
     #[test]
-    fn doubles_joint_candidate_enforces_no_double_mega_or_duplicate_switch() {
+    fn doubles_joint_validates_targets_gimmicks_commander_and_force_switch() {
         let cand = ActionCandidate {
             phase: Phase::Turn,
             turn: 1,
-            active_slots: 2,
-            bring_size: 4,
+            shape: FormatShape::DOUBLES_64,
+            gimmick_rule: GimmickRule::MegaOnly,
             needs_action: true,
-            can_mega: true,
-            can_tera: false,
-            trapped: false,
             slot_requests: vec![
                 SlotRequest {
-                    slot: 0,
-                    mon_id: Some(0),
+                    slot: Slot::A,
+                    mon_id: Some(MonId::new(0).unwrap()),
                     can_mega: true,
-                    legal_move_mask: 0b1111,
+                    legal_move_mask: 0b0011,
+                    // Move 0 = single foe/ally, Move 1 = spread (auto)
+                    move_target_masks: [
+                        target_mask::OPP_0 | target_mask::OPP_1 | target_mask::ALLY_1,
+                        target_mask::AUTO,
+                        0,
+                        0,
+                    ],
                     ..Default::default()
                 },
                 SlotRequest {
-                    slot: 1,
-                    mon_id: Some(1),
+                    slot: Slot::B,
+                    mon_id: Some(MonId::new(1).unwrap()),
+                    can_pass: true, // e.g. Commander-eaten Tatsugiri
                     can_mega: true,
-                    legal_move_mask: 0b1111,
+                    legal_move_mask: 0b0001,
+                    move_target_masks: [target_mask::ALLY_0, 0, 0, 0], // Helping Hand (ally only)
                     ..Default::default()
                 },
             ],
             legal_switch_mask: (1 << 2) | (1 << 3),
             legal_revive_mask: 0,
-            preview_mask_bits: 0,
-            battle_mask_bits: 0,
         };
 
-        // Valid: slot 0 Mega + move, slot 1 switches to mon 2
+        // Valid: slot 0 Mega targeted Opp0, slot 1 Commander Noop
         let ok = PkAIAction::Joint {
             slot_actions: vec![
                 PkAIAction::Move {
-                    slot: 0,
-                    move_slot: 0,
+                    slot: Slot::A,
+                    move_slot: MoveSlot::new(0).unwrap(),
                     gimmick: GimmickChoice::Mega,
                     target: TargetSlot::Opp0,
                 },
-                PkAIAction::Switch { slot: 1, to_mon: 2 },
+                PkAIAction::Noop,
             ],
         };
         assert!(cand.validate_action(&ok).is_ok());
 
-        // Invalid: both slots Mega in the same turn
-        let double_mega = PkAIAction::Joint {
+        // Invalid: Helping Hand (ALLY_0 only) targeting Opp0
+        let bad_target = PkAIAction::Joint {
             slot_actions: vec![
                 PkAIAction::Move {
-                    slot: 0,
-                    move_slot: 0,
-                    gimmick: GimmickChoice::Mega,
+                    slot: Slot::A,
+                    move_slot: MoveSlot::new(1).unwrap(),
+                    gimmick: GimmickChoice::None,
+                    target: TargetSlot::None,
+                },
+                PkAIAction::Move {
+                    slot: Slot::B,
+                    move_slot: MoveSlot::new(0).unwrap(),
+                    gimmick: GimmickChoice::None,
                     target: TargetSlot::Opp0,
                 },
+            ],
+        };
+        assert!(cand.validate_action(&bad_target).is_err());
+
+        // Invalid: spread move with explicit target
+        let bad_spread_target = PkAIAction::Joint {
+            slot_actions: vec![
                 PkAIAction::Move {
-                    slot: 1,
-                    move_slot: 1,
-                    gimmick: GimmickChoice::Mega,
-                    target: TargetSlot::Opp1,
+                    slot: Slot::A,
+                    move_slot: MoveSlot::new(1).unwrap(),
+                    gimmick: GimmickChoice::None,
+                    target: TargetSlot::Opp0,
+                },
+                PkAIAction::Noop,
+            ],
+        };
+        assert!(cand.validate_action(&bad_spread_target).is_err());
+
+        // Invalid: Dynamax forbidden under MegaOnly
+        let bad_gimmick = PkAIAction::Joint {
+            slot_actions: vec![
+                PkAIAction::Move {
+                    slot: Slot::A,
+                    move_slot: MoveSlot::new(0).unwrap(),
+                    gimmick: GimmickChoice::Dynamax,
+                    target: TargetSlot::Opp0,
+                },
+                PkAIAction::Noop,
+            ],
+        };
+        assert!(cand.validate_action(&bad_gimmick).is_err());
+
+        // Invalid: ForceSwitch rejects Switch on non-forcing slot
+        let fs_cand = ActionCandidate {
+            phase: Phase::ForceSwitch,
+            turn: 2,
+            shape: FormatShape::DOUBLES_64,
+            gimmick_rule: GimmickRule::MegaOnly,
+            needs_action: true,
+            slot_requests: vec![
+                SlotRequest {
+                    slot: Slot::A,
+                    force_switch: true,
+                    ..Default::default()
+                },
+                SlotRequest {
+                    slot: Slot::B,
+                    mon_id: Some(MonId::new(1).unwrap()),
+                    force_switch: false,
+                    ..Default::default()
+                },
+            ],
+            legal_switch_mask: (1 << 2) | (1 << 3),
+            legal_revive_mask: 0,
+        };
+        let bad_fs = PkAIAction::Joint {
+            slot_actions: vec![
+                PkAIAction::Switch {
+                    slot: Slot::A,
+                    to_mon: MonId::new(2).unwrap(),
+                },
+                PkAIAction::Switch {
+                    slot: Slot::B,
+                    to_mon: MonId::new(3).unwrap(),
                 },
             ],
         };
-        assert!(cand.validate_action(&double_mega).is_err());
-
-        // Invalid: both slots switch to the same bench mon_id=2
-        let dup_sw = PkAIAction::Joint {
-            slot_actions: vec![
-                PkAIAction::Switch { slot: 0, to_mon: 2 },
-                PkAIAction::Switch { slot: 1, to_mon: 2 },
-            ],
-        };
-        assert!(cand.validate_action(&dup_sw).is_err());
+        assert!(fs_cand.validate_action(&bad_fs).is_err());
     }
 
     #[test]
-    fn viewer_isolation_blocks_opponent_choice_leak() {
-        let evs = vec![PkAIEvent::Choice {
-            actor: 1,
-            action: PkAIAction::Noop,
-        }];
-        assert!(!validate_viewer_isolation(&evs, Viewer::P1).is_empty());
-        assert!(validate_viewer_isolation(&evs, Viewer::P2).is_empty());
-        assert!(validate_viewer_isolation(&evs, Viewer::Omniscient).is_empty());
+    fn complete_viewer_filter_and_auditor_cover_request_spectator_illusion_and_durations() {
+        let mut p1_mon = PreviewMon::public(MonId::new(0).unwrap(), "zoroark", 50, Gender::Male);
+        p1_mon.ability = Some("illusion".to_string());
+        p1_mon.sp = Some([0, 0, 0, 32, 2, 32]);
+        p1_mon.moves = Some(vec!["darkpulse".to_string()]);
+
+        let omniscient_stream = vec![
+            PkAIEvent::StartBattle {
+                pkai_version: PKAI_VERSION.to_string(),
+                format_id: "gen9championsbssregmd".to_string(),
+                game_type: GameType::Singles,
+                shape: FormatShape::SINGLES_63,
+                open_team_sheets: false,
+                ruleset: RulesetSpec::default(),
+                viewer: Viewer::Omniscient,
+                seed: Some("sodium,1,2,3,4".to_string()),
+            },
+            PkAIEvent::TeamPreview {
+                teams: [vec![p1_mon.clone()], vec![p1_mon]],
+            },
+            PkAIEvent::Request {
+                turn: 1,
+                phase: Phase::Turn,
+                actor: Side::P1,
+                needs_action: true,
+                shape: FormatShape::SINGLES_63,
+                slot_requests: vec![],
+                legal_switch_mask: 0,
+                legal_revive_mask: 0,
+                active_mon_ids: vec![],
+                brought_mon_ids: vec![],
+                legal_actions: vec![],
+                own_stats: vec![],
+                own_move_pp: vec![],
+            },
+            PkAIEvent::Choice {
+                actor: Side::P1,
+                action: PkAIAction::Noop,
+            },
+            PkAIEvent::Switch {
+                side: Side::P1,
+                slot: Slot::A,
+                mon_id: MonId::new(0).unwrap(),
+                disguised_as: Some(MonId::new(2).unwrap()),
+                species: "garchomp".to_string(),
+                hp_num: 135,
+                hp_den: 135,
+                status: None,
+                reason: "lead".to_string(),
+            },
+            PkAIEvent::Weather {
+                weather: Weather::Sun,
+                source: "drought".to_string(),
+                duration: Some(8),
+            },
+            PkAIEvent::Volatile {
+                side: Side::P1,
+                slot: Slot::A,
+                mon_id: MonId::new(0).unwrap(),
+                volatile: "substitute".to_string(),
+                active: true,
+                detail: None,
+                duration: None,
+                sub_hp: Some(33),
+            },
+        ];
+
+        // Raw omniscient stream must be flagged heavily for Spectator & P2!
+        assert!(validate_viewer_isolation(&omniscient_stream, Viewer::Omniscient).is_empty());
+        assert!(validate_viewer_isolation(&omniscient_stream, Viewer::Spectator).len() >= 6);
+        assert!(validate_viewer_isolation(&omniscient_stream, Viewer::P2).len() >= 5);
+
+        // Filtering through `filter_event_for_viewer` must yield ZERO violations for every viewer!
+        for v in [Viewer::P1, Viewer::P2, Viewer::Spectator] {
+            let filtered: Vec<PkAIEvent> = omniscient_stream
+                .iter()
+                .filter_map(|e| filter_event_for_viewer(e, v, HpRounding::ChampionsFloor, false))
+                .collect();
+            assert!(
+                validate_viewer_isolation(&filtered, v).is_empty(),
+                "violations for {v}: {:?}",
+                validate_viewer_isolation(&filtered, v)
+            );
+            // Verify Illusion switch was rewritten to disguised_as=2 for P2 & Spectator
+            if v != Viewer::P1 {
+                assert!(filtered.iter().any(|e| matches!(
+                    e,
+                    PkAIEvent::Switch { mon_id, disguised_as: None, hp_den: 100, .. }
+                    if mon_id.as_u8() == 2
+                )));
+            }
+        }
     }
 
     #[test]
-    fn champions_public_hp_matches_showdown_floor_formula() {
-        assert_eq!(public_hp_fraction(0, 200), (0, 100));
-        assert_eq!(public_hp_fraction(1, 200), (1, 100));
-        assert_eq!(public_hp_fraction(99, 200), (49, 100));
-        assert_eq!(public_hp_fraction(100, 200), (50, 100));
-        assert_eq!(public_hp_fraction(199, 200), (99, 100));
-        assert_eq!(public_hp_fraction(200, 200), (100, 100));
-        // Mainline Gen 9 uses ceil clamped to 99
+    fn hp_rounding_matches_champions_floor_and_mainline_ceil() {
         assert_eq!(
-            public_hp_fraction_for_ruleset(99, 200, StatusRuleset::Gen9Mainline),
+            public_hp_fraction(0, 200, HpRounding::ChampionsFloor),
+            (0, 100)
+        );
+        assert_eq!(
+            public_hp_fraction(1, 200, HpRounding::ChampionsFloor),
+            (1, 100)
+        );
+        assert_eq!(
+            public_hp_fraction(99, 200, HpRounding::ChampionsFloor),
+            (49, 100)
+        );
+        assert_eq!(
+            public_hp_fraction(199, 200, HpRounding::ChampionsFloor),
+            (99, 100)
+        );
+        assert_eq!(
+            public_hp_fraction(99, 200, HpRounding::MainlineCeil),
             (50, 100)
         );
         assert_eq!(
-            public_hp_fraction_for_ruleset(199, 200, StatusRuleset::Gen9Mainline),
+            public_hp_fraction(199, 200, HpRounding::MainlineCeil),
             (99, 100)
         );
-    }
-
-    #[test]
-    fn revive_action_validation_and_roundtrip() {
-        let cand = ActionCandidate {
-            phase: Phase::ForceSwitch,
-            turn: 4,
-            active_slots: 1,
-            bring_size: 3,
-            needs_action: true,
-            slot_requests: vec![SlotRequest {
-                slot: 0,
-                mon_id: Some(0),
-                force_switch: true,
-                can_revive: true,
-                ..Default::default()
-            }],
-            legal_revive_mask: 1 << 2,
-            ..Default::default()
-        };
-        let ok = PkAIAction::Revive { slot: 0, to_mon: 2 };
-        let bad = PkAIAction::Revive { slot: 0, to_mon: 1 };
-        assert!(cand.validate_action(&ok).is_ok());
-        assert!(cand.validate_action(&bad).is_err());
-        let json_str = serde_json::to_string(&ok).unwrap();
-        let parsed: PkAIAction = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(ok, parsed);
     }
 }

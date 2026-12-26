@@ -1,44 +1,41 @@
-//! Native Rust Pokémon Showdown Protocol <-> PkAI v2.0 bidirectional translator.
-//! Supports BOTH Singles (`active_slots = 1`) and Doubles (`active_slots = 2`, `p1a`/`p1b`/`p2a`/`p2b`),
-//! Champions Mega + SV Terastallization, Illusion `|replace|`, `|swap|`, multi-target spread moves,
-//! Revival Blessing, exact PP / post-Mega stats / bench Regenerator+Natural Cure sync, and complete
-//! `[from] ability:` / `[from] item:` CTS reveal parity.
+//! Native Rust Pokémon Showdown Protocol <-> `PkAI v3.0` bidirectional translator.
+//!
+//! Supports Singles (`active_slots = 1`) and Doubles (`active_slots = 2`, `p1a`/`p1b`/`p2a`/`p2b`),
+//! Champions Mega / Mega-Z, SV Terastallization, SwSh Dynamax, Gen 7 Z-Moves, VGC Open Team
+//! Sheets (`|showteam|`), Illusion `|replace|`, `|swap|`, multi-target spread moves, per-move
+//! Doubles target legality, Revival Blessing (`Revive`), Transform (`MoveSetChange`), parameterized
+//! volatiles (`Disable`/`Encore`/`Protosynthesis`/`Commander`), and strict CTS/OTS isolation.
 
 use std::collections::HashMap;
 
-use crate::codec::{
-    decode_singles_battle_action_with_gimmick, decode_singles_preview_action,
-    pkai_to_showdown_choice,
-};
+use crate::codec::{pkai_to_showdown_choice, singles_63};
+use crate::error::{PkAIError, Result};
 use crate::event::{
     GimmickChoice, ItemState, Phase, PkAIAction, PkAIEvent, PreviewMon, SlotRequest, TargetRef,
-    TargetSlot, Viewer, PKAI_VERSION,
+    Viewer, PKAI_VERSION,
 };
-use crate::ruleset::{GimmickRule, RulesetSpec};
+use crate::ruleset::{FormatShape, RulesetSpec};
+use crate::types::{
+    target_mask, to_id, BoostStage, EndReason, Gender, MajorStatus, MonId, MoveSlot, PokeType,
+    Side, Slot, StatStage, Terrain, Weather,
+};
 
-/// Canonical Pokémon Showdown alphanumeric lowercase identifier (`toID`).
-#[inline]
-pub fn to_id(s: &str) -> String {
-    s.bytes()
-        .filter(|b| b.is_ascii_alphanumeric())
-        .map(|b| (b as char).to_ascii_lowercase())
-        .collect()
-}
-
-fn parse_hp_status(raw: &str) -> (u16, u16, String) {
+fn parse_hp_status(raw: &str) -> (u16, u16, Option<MajorStatus>) {
     let raw = raw.trim();
     if raw.starts_with("0 fnt") || raw == "0" {
-        return (0, 100, String::new());
+        return (0, 100, None);
     }
     let mut parts = raw.split_whitespace();
     let hp_part = parts.next().unwrap_or("0/100");
-    let status = parts.next().unwrap_or("").to_string();
+    let status = parts
+        .next()
+        .and_then(|s| MajorStatus::parse_opt(s).ok().flatten());
     if let Some((n_s, d_s)) = hp_part.split_once('/') {
         let n = n_s
             .trim_end_matches(|c: char| !c.is_ascii_digit())
             .parse::<u16>()
             .unwrap_or(0);
-        // Showdown Champions/Gen 5+ appends health-bar color hints (`g`/`y`/`r`, e.g. `50/100g`, `20/100r`)
+        // Showdown Champions/Gen 5+ appends health-bar color hints (`g`/`y`/`r`, e.g. `50/100g`)
         let d = d_s
             .trim_end_matches(|c: char| !c.is_ascii_digit())
             .parse::<u16>()
@@ -53,50 +50,61 @@ fn parse_hp_status(raw: &str) -> (u16, u16, String) {
     }
 }
 
-fn parse_details(details: &str) -> (String, u8, String) {
+/// Extract `(species_id, base_species_id, level, gender)` from Showdown details
+/// (e.g. `"Charizard-Mega-X, L50, M"` -> `("charizardmegax", "charizard", 50, Male)`).
+fn parse_details(details: &str) -> (String, String, u8, Gender) {
     let mut iter = details.split(',').map(str::trim);
-    let species = to_id(iter.next().unwrap_or(""));
+    let raw_sp = iter.next().unwrap_or("");
+    let species = to_id(raw_sp);
+    let base_species = to_id(raw_sp.split('-').next().unwrap_or(raw_sp));
     let mut level = 50u8;
-    let mut gender = "N".to_string();
+    let mut gender = Gender::Genderless;
     for p in iter {
         if let Some(rest) = p.strip_prefix('L') {
             if let Ok(lv) = rest.parse::<u8>() {
                 level = lv;
             }
-        } else if p == "M" || p == "F" {
-            gender = p.to_string();
+        } else if p == "M" {
+            gender = Gender::Male;
+        } else if p == "F" {
+            gender = Gender::Female;
         }
     }
-    (species, level, gender)
+    (species, base_species, level, gender)
 }
 
-/// Parse Showdown ident `"p1a: Charizard"` / `"p2b: Heatran"` / `"p1: Blastoise"` -> `(side, slot, norm_ident)`.
-fn parse_ident(ident: &str) -> (u8, u8, String) {
+/// Parse Showdown ident `"p1a: Charizard"` / `"p2b: Heatran"` / `"p1: Blastoise"` -> `Some((side, slot, norm_ident))`.
+fn parse_ident(ident: &str) -> Option<(Side, Slot, String)> {
     let trimmed = ident.trim();
-    let side = if trimmed.starts_with("p1") { 0u8 } else { 1u8 };
-    let slot = if trimmed.len() >= 3 && trimmed.as_bytes()[2] == b'b' {
-        1u8
+    let side = if trimmed.starts_with("p1") {
+        Side::P1
+    } else if trimmed.starts_with("p2") {
+        Side::P2
     } else {
-        0u8
+        return None;
+    };
+    let slot = if trimmed.len() >= 3 && trimmed.as_bytes()[2] == b'b' {
+        Slot::B
+    } else {
+        Slot::A
     };
     let norm = match trimmed.split_once(':') {
-        Some((_, rest)) => format!("p{}:{}", side + 1, rest),
+        Some((_, rest)) => format!("p{}:{}", side.as_u8() + 1, rest),
         None => trimmed.to_string(),
     };
-    (side, slot, norm)
+    Some((side, slot, norm))
 }
 
-fn stat_str_to_idx(s: &str) -> Option<usize> {
-    match s.trim() {
-        "atk" => Some(0),
-        "def" => Some(1),
-        "spa" => Some(2),
-        "spd" => Some(3),
-        "spe" => Some(4),
-        "acc" | "accuracy" => Some(5),
-        "eva" | "evasion" => Some(6),
-        _ => None,
-    }
+/// Strip Showdown `[from] `, `move: `, `ability: `, `item: ` wrappers into a clean normalized source.
+fn clean_source(raw: &str) -> String {
+    let s = raw.trim();
+    let s = s.strip_prefix("[from] ").unwrap_or(s);
+    let s = s
+        .strip_prefix("move: ")
+        .or_else(|| s.strip_prefix("ability: "))
+        .or_else(|| s.strip_prefix("item: "))
+        .unwrap_or(s);
+    to_id(s)
 }
 
 fn is_partial_trap_move(mv_id: &str) -> bool {
@@ -117,143 +125,233 @@ fn is_partial_trap_move(mv_id: &str) -> bool {
 
 #[derive(Clone, Debug)]
 struct PreviewMeta {
-    mon_id: u8,
+    mon_id: MonId,
     species: String,
+    base_species: String,
     level: u8,
-    gender: String,
+    gender: Gender,
 }
 
-/// Stateful Showdown protocol -> viewer-isolated PkAI v2.0 translator (Singles & Doubles).
+#[derive(Clone, Debug, Default)]
+struct OtsSheetEntry {
+    species: String,
+    base_species: String,
+    ability: Option<String>,
+    item: Option<String>,
+    moves: Option<Vec<String>>,
+    tera_type: Option<PokeType>,
+    gigantamax: Option<bool>,
+}
+
+/// Parse Showdown packed OTS string from `|showteam|pX|<packed>` (sets separated by `]`).
+fn parse_showteam_packed(packed: &str) -> Vec<OtsSheetEntry> {
+    let mut entries = Vec::new();
+    for raw_mon in packed.split(']') {
+        let raw_mon = raw_mon.trim();
+        if raw_mon.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = raw_mon.split('|').collect();
+        let nick = fields.first().copied().unwrap_or("").trim();
+        let sp_field = fields.get(1).copied().unwrap_or("").trim();
+        let raw_sp = if sp_field.is_empty() { nick } else { sp_field };
+        let species = to_id(raw_sp);
+        if species.is_empty() {
+            continue;
+        }
+        let base_species = to_id(raw_sp.split('-').next().unwrap_or(raw_sp));
+        let item = fields.get(2).map(|s| to_id(s)).filter(|s| !s.is_empty());
+        let ability = fields.get(3).map(|s| to_id(s)).filter(|s| !s.is_empty());
+        let moves = fields.get(4).map(|s| {
+            s.split(',')
+                .map(to_id)
+                .filter(|m| !m.is_empty())
+                .collect::<Vec<_>>()
+        });
+        let moves = moves.filter(|v| !v.is_empty());
+        // Packed field 11: `happiness,pokeball,hpType,gigantamax,dynamaxLevel,teraType`
+        let mut tera_type = None;
+        let mut gigantamax = None;
+        if let Some(misc) = fields.get(11) {
+            let sub: Vec<&str> = misc.split(',').collect();
+            if sub.get(3).is_some_and(|s| s.eq_ignore_ascii_case("G")) {
+                gigantamax = Some(true);
+            }
+            if let Some(tt) = sub.get(5).filter(|s| !s.trim().is_empty()) {
+                tera_type = PokeType::from_showdown_id(tt).ok();
+            }
+        }
+        entries.push(OtsSheetEntry {
+            species,
+            base_species,
+            ability,
+            item,
+            moves,
+            tera_type,
+            gigantamax,
+        });
+    }
+    entries
+}
+
+/// Stateful Pokémon Showdown protocol -> viewer-isolated `PkAI v3.0` translator (Singles & Doubles).
 #[derive(Clone, Debug)]
 pub struct ShowdownAdapter {
-    pub viewer_side: u8,
+    pub viewer_side: Side,
     pub viewer: Viewer,
     pub format_id: String,
-    pub active_slots: u8,
+    pub shape: FormatShape,
     pub open_team_sheets: bool,
-    pub bring_size: u8,
     pub ruleset: RulesetSpec,
     pub turn: u16,
     started: bool,
     preview_emitted: bool,
     player_names: [String; 2],
-    preview_species: [Vec<String>; 2],
     preview_meta: [Vec<PreviewMeta>; 2],
-    ident_to_mon: HashMap<(u8, String), u8>,
-    pub own_party_order: Vec<u8>,
-    active_mon_id: [[Option<u8>; 2]; 2],
-    active_boosts: [[[i8; 7]; 2]; 2],
+    ots_sheets: [Vec<OtsSheetEntry>; 2],
+    ident_to_mon: HashMap<(Side, String), MonId>,
+    pub own_party_order: Vec<MonId>,
+    active_mon_id: [[Option<MonId>; 2]; 2],
+    active_boosts: [[[BoostStage; 7]; 2]; 2],
     side_spikes: [u8; 2],
     side_tspikes: [u8; 2],
     last_hp: [[(u16, u16); 6]; 2],
-    last_status: [[String; 6]; 2],
+    last_status: [[Option<MajorStatus>; 6]; 2],
     own_known_stats: [Option<[u16; 6]>; 6],
     own_move_pp: [[Option<(String, u8)>; 4]; 6],
-    /// Pending crit / type-effectiveness annotations emitted right before `|-damage|`.
-    pending_crit: Option<(u8, u8)>,
-    pending_eff: Option<(u8, u8, i8)>,
-    /// Active mon abilities known to this adapter (used for Pressure PP tracking).
+    pending_crit: Option<(Side, Slot)>,
+    pending_eff: Option<(Side, Slot, i8)>,
     active_ability: [[String; 2]; 2],
-    /// Tracks whether a mon's item has been consumed/removed so follow-up `[from] item:` lines
-    /// (e.g. `-enditem|Sitrus Berry` + `-heal|[from] item: Sitrus Berry`) never un-consume it.
     item_consumed: [[bool; 6]; 2],
-    /// Remaining Wish residuals per side (ticked on `|upkeep` so Wish expiry on fainted/full-HP
-    /// slots emits `SlotCondition("wish", false)` even when Showdown logs no `-heal`).
-    wish_turns_rem: [u8; 2],
-    /// True when Showdown's latest active move list had length 1 (`struggle`, `recharge`, or `lockedmove`).
-    last_single_move_request: bool,
+    /// Remaining Wish residuals indexed by `[side][slot]` (supports both Singles and Doubles!).
+    wish_turns_rem: [[u8; 2]; 2],
+    /// Per-slot flag when Showdown's latest active move list had length 1 (`struggle`/`recharge`/`lockedmove`).
+    last_single_move_request: [bool; 2],
 }
 
 impl ShowdownAdapter {
     pub fn new(
-        viewer_side: u8,
+        viewer_side: Side,
         format_id: impl Into<String>,
         open_team_sheets: bool,
-        bring_size: u8,
-        active_slots: u8,
+        shape: FormatShape,
         ruleset: RulesetSpec,
-    ) -> Result<Self, String> {
-        if viewer_side > 1 {
-            return Err(format!("viewer_side must be 0 or 1, got {viewer_side}"));
-        }
-        if active_slots == 0 || active_slots > 2 {
-            return Err(format!("active_slots must be 1 or 2, got {active_slots}"));
-        }
+    ) -> Result<Self> {
+        shape.validate()?;
         Ok(Self {
             viewer_side,
-            viewer: if viewer_side == 0 {
+            viewer: if viewer_side == Side::P1 {
                 Viewer::P1
             } else {
                 Viewer::P2
             },
             format_id: format_id.into(),
-            active_slots,
+            shape,
             open_team_sheets,
-            bring_size,
             ruleset,
             turn: 0,
             started: false,
             preview_emitted: false,
             player_names: [String::new(), String::new()],
-            preview_species: [Vec::new(), Vec::new()],
             preview_meta: [Vec::new(), Vec::new()],
+            ots_sheets: [Vec::new(), Vec::new()],
             ident_to_mon: HashMap::new(),
             own_party_order: Vec::new(),
             active_mon_id: [[None; 2]; 2],
-            active_boosts: [[[0; 7]; 2]; 2],
+            active_boosts: [[[BoostStage::ZERO; 7]; 2]; 2],
             side_spikes: [0; 2],
             side_tspikes: [0; 2],
             last_hp: [[(100, 100); 6]; 2],
-            last_status: Default::default(),
+            last_status: [[None; 6]; 2],
             own_known_stats: [None; 6],
             own_move_pp: Default::default(),
             pending_crit: None,
             pending_eff: None,
             active_ability: Default::default(),
             item_consumed: [[false; 6]; 2],
-            wish_turns_rem: [0; 2],
-            last_single_move_request: false,
+            wish_turns_rem: [[0; 2]; 2],
+            last_single_move_request: [false; 2],
         })
     }
 
-    fn resolve_mon_id(&mut self, side: u8, ident: &str, species: &str) -> u8 {
+    /// Resolve a Pokémon's stable `MonId` without prefix-collision bugs (e.g. `Porygon` vs `Porygon2`
+    /// or `Zoroark` vs `Zoroark-Hisui`).
+    fn resolve_mon_id(
+        &mut self,
+        side: Side,
+        ident: &str,
+        species: &str,
+        base_species: &str,
+    ) -> MonId {
         let key = (side, ident.to_string());
         if let Some(&mid) = self.ident_to_mon.get(&key) {
             return mid;
         }
-        let s = side as usize;
-        let used: Vec<u8> = self
+        let s = side.as_usize();
+        let used: Vec<MonId> = self
             .ident_to_mon
             .iter()
             .filter_map(|((ks, _), &m)| if *ks == side { Some(m) } else { None })
             .collect();
-        for (mid, sp) in self.preview_species[s].iter().enumerate() {
-            let mid_u8 = mid as u8;
-            if !used.contains(&mid_u8) && (sp == species || species.starts_with(sp)) {
-                self.ident_to_mon.insert(key, mid_u8);
-                return mid_u8;
+
+        // 1. Exact species match against an unused Team Preview slot
+        for pm in &self.preview_meta[s] {
+            if !used.contains(&pm.mon_id) && pm.species == species {
+                self.ident_to_mon.insert(key, pm.mon_id);
+                return pm.mon_id;
             }
         }
-        for (mid, sp) in self.preview_species[s].iter().enumerate() {
-            if sp == species || species.starts_with(sp) {
-                let mid_u8 = mid as u8;
-                self.ident_to_mon.insert(key, mid_u8);
-                return mid_u8;
+        // 2. Base-species forme match (e.g. Charizard -> Charizard-Mega-X, Palafin -> Palafin-Hero)
+        //    against an unused slot — never confuses Porygon with Porygon2!
+        for pm in &self.preview_meta[s] {
+            if !used.contains(&pm.mon_id)
+                && !base_species.is_empty()
+                && pm.base_species == base_species
+            {
+                self.ident_to_mon.insert(key, pm.mon_id);
+                return pm.mon_id;
             }
         }
-        let mid_u8 = (self.preview_species[s].len().min(5)) as u8;
-        if self.preview_species[s].len() < 6 {
-            self.preview_species[s].push(species.to_string());
+        // 3. Exact species fallback (already-bound slot)
+        for pm in &self.preview_meta[s] {
+            if pm.species == species {
+                self.ident_to_mon.insert(key, pm.mon_id);
+                return pm.mon_id;
+            }
         }
-        self.ident_to_mon.insert(key, mid_u8);
-        mid_u8
+        // 4. Base-species fallback
+        for pm in &self.preview_meta[s] {
+            if !base_species.is_empty() && pm.base_species == base_species {
+                self.ident_to_mon.insert(key, pm.mon_id);
+                return pm.mon_id;
+            }
+        }
+        // 5. Dynamically allocate a new slot (e.g. no-TeamPreview formats like Random Battles)
+        let next_idx = self.preview_meta[s].len().min(5) as u8;
+        let mid = MonId::new(next_idx).expect("next_idx <= 5");
+        if self.preview_meta[s].len() < 6 {
+            self.preview_meta[s].push(PreviewMeta {
+                mon_id: mid,
+                species: species.to_string(),
+                base_species: base_species.to_string(),
+                level: self.ruleset.level_cap,
+                gender: Gender::Genderless,
+            });
+        }
+        self.ident_to_mon.insert(key, mid);
+        mid
     }
 
-    fn resolve_existing_or_active(&self, side: u8, slot: u8, norm: &str) -> u8 {
+    #[inline]
+    fn active_mon(&self, side: Side, slot: Slot) -> Option<MonId> {
+        self.active_mon_id[side.as_usize()][slot.as_usize()]
+    }
+
+    fn resolve_existing_or_active(&self, side: Side, slot: Slot, norm: &str) -> Option<MonId> {
         if let Some(&mid) = self.ident_to_mon.get(&(side, norm.to_string())) {
-            return mid;
+            return Some(mid);
         }
-        self.active_mon_id[side as usize][slot as usize].unwrap_or(0)
+        self.active_mon(side, slot)
     }
 
     /// Emit `RevealAbility` or `RevealItem` whenever Showdown tags a line with
@@ -261,31 +359,31 @@ impl ShowdownAdapter {
     fn maybe_emit_from_source(
         &mut self,
         parts: &[&str],
-        default_side: u8,
-        default_slot: u8,
-        default_mid: u8,
+        default_target: Option<(Side, Slot, MonId)>,
         allow_item: bool,
         out: &mut Vec<PkAIEvent>,
     ) {
-        let mut of_target: Option<(u8, u8, u8)> = None;
+        let mut of_target: Option<(Side, Slot, MonId)> = None;
         let mut from_ability: Option<String> = None;
         let mut from_item: Option<String> = None;
         for &p in parts.iter().skip(3) {
             if let Some(rest) = p.strip_prefix("[of] ") {
-                let (s, sl, norm) = parse_ident(rest);
-                let mid = self.resolve_existing_or_active(s, sl, &norm);
-                of_target = Some((s, sl, mid));
+                if let Some((s, sl, norm)) = parse_ident(rest) {
+                    if let Some(mid) = self.resolve_existing_or_active(s, sl, &norm) {
+                        of_target = Some((s, sl, mid));
+                    }
+                }
             } else if let Some(rest) = p.strip_prefix("[from] ability: ") {
                 from_ability = Some(to_id(rest));
             } else if let Some(rest) = p.strip_prefix("[from] item: ") {
                 from_item = Some(to_id(rest));
             }
         }
-        let (s, sl, mid) = of_target.unwrap_or((default_side, default_slot, default_mid));
-        if let Some(ab) = from_ability {
+        let target = of_target.or(default_target);
+        if let (Some(ab), Some((s, sl, mid))) = (from_ability, target) {
             if !ab.is_empty() {
-                if self.active_mon_id[s as usize][sl as usize] == Some(mid) {
-                    self.active_ability[s as usize][sl as usize] = ab.clone();
+                if self.active_mon(s, sl) == Some(mid) {
+                    self.active_ability[s.as_usize()][sl.as_usize()] = ab.clone();
                 }
                 out.push(PkAIEvent::RevealAbility {
                     side: s,
@@ -298,35 +396,40 @@ impl ShowdownAdapter {
         if allow_item {
             if let Some(it) = from_item {
                 // `|-heal|p1a: X|...|[from] item: Shell Bell|[of] p2a: Y` belongs to healer (`default`), NOT `[of]`!
-                let (is, isl, imid) = if it == "shellbell" {
-                    (default_side, default_slot, default_mid)
+                let item_owner = if it == "shellbell" {
+                    default_target
                 } else {
-                    (s, sl, mid)
+                    target
                 };
-                if !it.is_empty() && !self.item_consumed[is as usize][imid as usize] {
-                    out.push(PkAIEvent::RevealItem {
-                        side: is,
-                        slot: isl,
-                        mon_id: imid,
-                        item: it,
-                        state: ItemState::Held,
-                    });
+                if let Some((is, isl, imid)) = item_owner {
+                    if !it.is_empty() && !self.item_consumed[is.as_usize()][imid.as_usize()] {
+                        out.push(PkAIEvent::RevealItem {
+                            side: is,
+                            slot: isl,
+                            mon_id: imid,
+                            item: it,
+                            state: ItemState::Held,
+                        });
+                    }
                 }
             }
         }
     }
 
-    /// Translate Showdown protocol lines + optional `|request|` JSON into `PkAIEvent`s (v2.0).
+    /// Translate Showdown protocol lines (including inline `|request|` lines) + optional
+    /// standalone `request_json` into viewer-isolated `PkAIEvent`s (`PkAI v3.0`).
     pub fn parse_protocol(
         &mut self,
         log_lines: &[String],
         request_json: Option<&str>,
-    ) -> Result<Vec<PkAIEvent>, String> {
-        let req_val: Option<serde_json::Value> = match request_json {
-            Some(s) if !s.trim().is_empty() => Some(
-                serde_json::from_str(s)
-                    .map_err(|e| format!("invalid Showdown request JSON: {e}"))?,
-            ),
+    ) -> Result<Vec<PkAIEvent>> {
+        let mut req_val: Option<serde_json::Value> = match request_json {
+            Some(s) if !s.trim().is_empty() => {
+                Some(serde_json::from_str(s).map_err(|e| PkAIError::Json {
+                    context: "invalid Showdown request JSON".to_string(),
+                    source: e,
+                })?)
+            }
             _ => None,
         };
 
@@ -336,29 +439,68 @@ impl ShowdownAdapter {
             out.push(PkAIEvent::StartBattle {
                 pkai_version: PKAI_VERSION.to_string(),
                 format_id: self.format_id.clone(),
-                game_type: if self.active_slots == 1 {
-                    "singles".to_string()
-                } else {
-                    "doubles".to_string()
-                },
-                active_slots: self.active_slots,
-                team_size: 6,
-                bring_size: self.bring_size,
+                game_type: self.shape.game_type(),
+                shape: self.shape,
                 open_team_sheets: self.open_team_sheets,
-                ruleset: self.ruleset,
+                ruleset: self.ruleset.clone(),
                 viewer: self.viewer,
                 seed: None,
             });
         }
 
         let mut last_move_id = String::new();
-        let mut last_move_out_idx: Option<(usize, u8, u8)> = None;
-        let mut pending_slot_cond: Option<(u8, u8, String)> = None;
+        let mut last_move_actor: Option<TargetRef> = None;
+        let mut last_move_out_idx: Option<(usize, Side, Slot)> = None;
+        let mut pending_slot_cond: Option<(Side, Slot, String)> = None;
 
         for raw in log_lines {
             if !raw.starts_with('|') {
                 continue;
             }
+            // Handle inline `|request|{...}` lines directly (JSON may contain `|` characters!)
+            if let Some(rest) = raw.strip_prefix("|request|") {
+                let trimmed = rest.trim();
+                if !trimmed.is_empty() {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(trimmed).map_err(|e| PkAIError::Json {
+                            context: "invalid inline Showdown |request| JSON".to_string(),
+                            source: e,
+                        })?;
+                    if !self.preview_emitted
+                        && parsed
+                            .get("teamPreview")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                    {
+                        self.emit_preview(&mut out, Some(&parsed));
+                    }
+                    // If an explicit `request_json` argument wasn't supplied, translate inline requests too.
+                    if request_json.is_none() {
+                        let req_ev = self.translate_request(&parsed, &mut out);
+                        out.push(req_ev);
+                    } else {
+                        req_val = Some(parsed);
+                    }
+                }
+                continue;
+            }
+            // `|showteam|pX|<packed>` contains `|` inside the packed payload, so splitn(4, '|')!
+            if let Some(rest) = raw.strip_prefix("|showteam|") {
+                if let Some((player_str, packed)) = rest.split_once('|') {
+                    let side_idx = if player_str.trim() == "p1" {
+                        Some(0usize)
+                    } else if player_str.trim() == "p2" {
+                        Some(1usize)
+                    } else {
+                        None
+                    };
+                    if let Some(si) = side_idx {
+                        self.ots_sheets[si] = parse_showteam_packed(packed);
+                    }
+                }
+                continue;
+            }
+
             let parts: Vec<&str> = raw.split('|').collect();
             let tag = parts.get(1).copied().unwrap_or("");
 
@@ -366,13 +508,15 @@ impl ShowdownAdapter {
             if tag != "-fail" && tag != "-hint" && !tag.is_empty() {
                 if let Some((ps, psl, pcond)) = pending_slot_cond.take() {
                     if pcond == "wish" {
-                        self.wish_turns_rem[ps as usize] = 2;
+                        self.wish_turns_rem[ps.as_usize()][psl.as_usize()] = 2;
                     }
                     out.push(PkAIEvent::SlotCondition {
                         side: ps,
                         slot: psl,
                         condition: pcond,
                         active: true,
+                        source_mon: None,
+                        duration: None,
                     });
                 }
             }
@@ -394,14 +538,20 @@ impl ShowdownAdapter {
                     }
                 }
                 "poke" if parts.len() >= 4 => {
-                    let side = if parts[2] == "p1" { 0usize } else { 1usize };
-                    let (sp, lv, gen) = parse_details(parts[3]);
-                    let mid = self.preview_species[side].len() as u8;
-                    if mid < 6 {
-                        self.preview_species[side].push(sp.clone());
-                        self.preview_meta[side].push(PreviewMeta {
-                            mon_id: mid,
+                    let side_idx = if parts[2] == "p1" {
+                        0usize
+                    } else if parts[2] == "p2" {
+                        1usize
+                    } else {
+                        continue;
+                    };
+                    let (sp, base_sp, lv, gen) = parse_details(parts[3]);
+                    let mid_idx = self.preview_meta[side_idx].len();
+                    if mid_idx < 6 {
+                        self.preview_meta[side_idx].push(PreviewMeta {
+                            mon_id: MonId::new(mid_idx as u8).expect("mid_idx < 6"),
                             species: sp,
+                            base_species: base_sp,
                             level: lv,
                             gender: gen,
                         });
@@ -411,16 +561,25 @@ impl ShowdownAdapter {
                     self.emit_preview(&mut out, req_val.as_ref());
                 }
                 "upkeep" => {
-                    for (s, rem) in self.wish_turns_rem.iter_mut().enumerate() {
-                        if *rem > 0 {
-                            *rem -= 1;
-                            if *rem == 0 {
-                                out.push(PkAIEvent::SlotCondition {
-                                    side: s as u8,
-                                    slot: 0,
-                                    condition: "wish".to_string(),
-                                    active: false,
-                                });
+                    for (s_idx, side_rems) in self.wish_turns_rem.iter_mut().enumerate() {
+                        let side = Side::new(s_idx as u8).expect("s_idx < 2");
+                        for (sl_idx, rem) in side_rems
+                            .iter_mut()
+                            .enumerate()
+                            .take(self.shape.active_slots as usize)
+                        {
+                            if *rem > 0 {
+                                *rem -= 1;
+                                if *rem == 0 {
+                                    out.push(PkAIEvent::SlotCondition {
+                                        side,
+                                        slot: Slot::new(sl_idx as u8).expect("sl_idx < 2"),
+                                        condition: "wish".to_string(),
+                                        active: false,
+                                        source_mon: None,
+                                        duration: None,
+                                    });
+                                }
                             }
                         }
                     }
@@ -435,23 +594,26 @@ impl ShowdownAdapter {
                     }
                 }
                 "switch" | "drag" if parts.len() >= 5 => {
+                    let Some((side, slot, norm)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
                     self.pending_crit = None;
                     self.pending_eff = None;
                     last_move_out_idx = None;
-                    let (side, slot, norm) = parse_ident(parts[2]);
-                    let (sp, _, _) = parse_details(parts[3]);
-                    let mid = self.resolve_mon_id(side, &norm, &sp);
+                    let (sp, base_sp, _, _) = parse_details(parts[3]);
+                    let mid = self.resolve_mon_id(side, &norm, &sp, &base_sp);
                     let (hp_n, hp_d, st) = parse_hp_status(parts[4]);
-                    self.active_mon_id[side as usize][slot as usize] = Some(mid);
-                    self.active_boosts[side as usize][slot as usize] = [0; 7];
-                    self.active_ability[side as usize][slot as usize].clear();
-                    self.last_hp[side as usize][mid as usize] = (hp_n, hp_d);
-                    self.last_status[side as usize][mid as usize] = st.clone();
+                    self.active_mon_id[side.as_usize()][slot.as_usize()] = Some(mid);
+                    self.active_boosts[side.as_usize()][slot.as_usize()] = [BoostStage::ZERO; 7];
+                    self.active_ability[side.as_usize()][slot.as_usize()].clear();
+                    self.last_hp[side.as_usize()][mid.as_usize()] = (hp_n, hp_d);
+                    self.last_status[side.as_usize()][mid.as_usize()] = st;
                     let from_shed_tail = parts.iter().skip(5).any(|&p| p == "[from] Shed Tail");
                     out.push(PkAIEvent::Switch {
                         side,
                         slot,
                         mon_id: mid,
+                        disguised_as: None,
                         species: sp,
                         hp_num: hp_n,
                         hp_den: hp_d,
@@ -471,21 +633,25 @@ impl ShowdownAdapter {
                             mon_id: mid,
                             volatile: "substitute".to_string(),
                             active: true,
+                            detail: None,
+                            duration: None,
+                            sub_hp: None,
                         });
                     }
                 }
                 "replace" if parts.len() >= 4 => {
-                    let (side, slot, norm) = parse_ident(parts[2]);
-                    let (sp, _, _) = parse_details(parts[3]);
-                    let mid = self.resolve_mon_id(side, &norm, &sp);
-                    let (hp_n, hp_d, st) = parts.get(4).map(|s| parse_hp_status(s)).unwrap_or((
-                        100,
-                        100,
-                        String::new(),
-                    ));
-                    self.active_mon_id[side as usize][slot as usize] = Some(mid);
-                    self.last_hp[side as usize][mid as usize] = (hp_n, hp_d);
-                    self.last_status[side as usize][mid as usize] = st.clone();
+                    let Some((side, slot, norm)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let (sp, base_sp, _, _) = parse_details(parts[3]);
+                    let mid = self.resolve_mon_id(side, &norm, &sp, &base_sp);
+                    let (hp_n, hp_d, st) = parts
+                        .get(4)
+                        .map(|s| parse_hp_status(s))
+                        .unwrap_or((100, 100, None));
+                    self.active_mon_id[side.as_usize()][slot.as_usize()] = Some(mid);
+                    self.last_hp[side.as_usize()][mid.as_usize()] = (hp_n, hp_d);
+                    self.last_status[side.as_usize()][mid.as_usize()] = st;
                     out.push(PkAIEvent::Replace {
                         side,
                         slot,
@@ -497,24 +663,38 @@ impl ShowdownAdapter {
                     });
                 }
                 "swap" if parts.len() >= 4 => {
-                    let (side, slot_a, _) = parse_ident(parts[2]);
-                    let slot_b = parts[3].trim().parse::<u8>().unwrap_or(1 - slot_a).min(1);
-                    self.active_mon_id[side as usize].swap(slot_a as usize, slot_b as usize);
-                    self.active_boosts[side as usize].swap(slot_a as usize, slot_b as usize);
-                    self.active_ability[side as usize].swap(slot_a as usize, slot_b as usize);
-                    out.push(PkAIEvent::SwapPositions {
-                        side,
-                        slot_a,
-                        slot_b,
-                    });
+                    let Some((side, slot_a, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let slot_b_raw = parts[3]
+                        .trim()
+                        .parse::<u8>()
+                        .unwrap_or(slot_a.other().as_u8())
+                        .min(1);
+                    let slot_b = Slot::new(slot_b_raw).expect("slot_b <= 1");
+                    if slot_a != slot_b {
+                        self.active_mon_id[side.as_usize()]
+                            .swap(slot_a.as_usize(), slot_b.as_usize());
+                        self.active_boosts[side.as_usize()]
+                            .swap(slot_a.as_usize(), slot_b.as_usize());
+                        self.active_ability[side.as_usize()]
+                            .swap(slot_a.as_usize(), slot_b.as_usize());
+                        out.push(PkAIEvent::SwapPositions {
+                            side,
+                            slot_a,
+                            slot_b,
+                        });
+                    }
                 }
                 "-mega" if parts.len() >= 5 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
                     let base = to_id(parts[3]);
                     let item = to_id(parts[4]);
-                    // Showdown emits `|detailschange|pXa: Mon|Mon-Mega-Z, L50` immediately BEFORE `|-mega|`;
-                    // reuse its exact species ID (handles Mega X/Y/Z and irregular stone names cleanly!)
                     let prev_dc_sp = match out.last() {
                         Some(PkAIEvent::FormeChange {
                             side: fs,
@@ -545,20 +725,29 @@ impl ShowdownAdapter {
                     });
                 }
                 "-terastallize" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    out.push(PkAIEvent::Terastallize {
-                        side,
-                        slot,
-                        mon_id: mid,
-                        tera_type: parts[3].trim().to_string(),
-                    });
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    if let Ok(tera_type) = PokeType::from_showdown_id(parts[3]) {
+                        out.push(PkAIEvent::Terastallize {
+                            side,
+                            slot,
+                            mon_id: mid,
+                            tera_type,
+                        });
+                    }
                 }
                 "detailschange" | "-formechange" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    let (sp, _, _) = parse_details(parts[3]);
-                    // Showdown emits `detailschange` right after `-mega`; emit FormeChange only for non-Mega changes
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    let (sp, _, _, _) = parse_details(parts[3]);
                     let is_mega_dup = out.last().is_some_and(|ev| {
                         matches!(
                             ev,
@@ -576,19 +765,59 @@ impl ShowdownAdapter {
                         });
                     }
                 }
+                "-transform" if parts.len() >= 4 => {
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    self.maybe_emit_from_source(&parts, Some((side, slot, mid)), false, &mut out);
+                    if let Some((ts, tsl, _)) = parse_ident(parts[3]) {
+                        // Copy target's boosts as Showdown Transform copies stat stages without `-copyboost`
+                        let copied = self.active_boosts[ts.as_usize()][tsl.as_usize()];
+                        self.active_boosts[side.as_usize()][slot.as_usize()] = copied;
+                        out.push(PkAIEvent::SetBoosts {
+                            side,
+                            slot,
+                            mon_id: mid,
+                            boosts: copied,
+                            source: "transform".to_string(),
+                        });
+                        if let Some(tmid) = self.active_mon(ts, tsl) {
+                            if let Some(sp) = self.preview_meta[ts.as_usize()]
+                                .iter()
+                                .find(|p| p.mon_id == tmid)
+                                .map(|p| p.species.clone())
+                            {
+                                out.push(PkAIEvent::FormeChange {
+                                    side,
+                                    slot,
+                                    mon_id: mid,
+                                    new_species: sp,
+                                    permanent: false,
+                                });
+                            }
+                        }
+                    }
+                }
                 "move" if parts.len() >= 4 => {
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
                     self.pending_crit = None;
                     self.pending_eff = None;
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
                     let mv_id = to_id(parts[3]);
                     last_move_id = mv_id.clone();
+                    last_move_actor = Some(TargetRef { side, slot });
                     let mut targets = Vec::new();
                     let mut spread = false;
                     let mut failed = false;
                     if let Some(t_str) = parts.get(4) {
-                        if t_str.starts_with("p1") || t_str.starts_with("p2") {
-                            let (ts, tsl, _) = parse_ident(t_str);
+                        if let Some((ts, tsl, _)) = parse_ident(t_str) {
                             targets.push(TargetRef {
                                 side: ts,
                                 slot: tsl,
@@ -600,9 +829,7 @@ impl ShowdownAdapter {
                             spread = true;
                             targets.clear();
                             for item in rest.split(',') {
-                                let trimmed = item.trim();
-                                if trimmed.starts_with("p1") || trimmed.starts_with("p2") {
-                                    let (ts, tsl, _) = parse_ident(trimmed);
+                                if let Some((ts, tsl, _)) = parse_ident(item) {
                                     targets.push(TargetRef {
                                         side: ts,
                                         slot: tsl,
@@ -613,16 +840,19 @@ impl ShowdownAdapter {
                             failed = true;
                         }
                     }
-                    // Track own PP decrement matching Tracker::Move (even failed `[still]` moves spend PP!)
+                    // Track own PP decrement matching Pressure across ALL targeted opposing slots!
                     if side == self.viewer_side {
-                        let opp_side = (1 - side) as usize;
-                        let opp_pressure = self.active_ability[opp_side][0] == "pressure";
-                        let dec = if opp_pressure && targets.iter().any(|t| t.side != side) {
-                            2u8
-                        } else {
-                            1u8
-                        };
-                        for (m, pp) in self.own_move_pp[mid as usize].iter_mut().flatten() {
+                        let opp_side = side.opponent();
+                        let pressure_hits: u8 = targets
+                            .iter()
+                            .filter(|t| {
+                                t.side == opp_side
+                                    && self.active_ability[opp_side.as_usize()][t.slot.as_usize()]
+                                        == "pressure"
+                            })
+                            .count() as u8;
+                        let dec = 1u8.saturating_add(pressure_hits);
+                        for (m, pp) in self.own_move_pp[mid.as_usize()].iter_mut().flatten() {
                             if *m == mv_id {
                                 *pp = pp.saturating_sub(dec);
                                 break;
@@ -645,7 +875,9 @@ impl ShowdownAdapter {
                     }
                 }
                 "-fail" if parts.len() >= 3 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
                     if let Some((idx, ms, msl)) = last_move_out_idx {
                         if ms == side && msl == slot {
                             if let Some(PkAIEvent::Move { failed, .. }) = out.get_mut(idx) {
@@ -659,35 +891,49 @@ impl ShowdownAdapter {
                     {
                         pending_slot_cond = None;
                     }
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    self.maybe_emit_from_source(&parts, side, slot, mid, true, &mut out);
+                    if let Some(mid) = self.active_mon(side, slot) {
+                        self.maybe_emit_from_source(
+                            &parts,
+                            Some((side, slot, mid)),
+                            true,
+                            &mut out,
+                        );
+                    }
                 }
                 "-crit" if parts.len() >= 3 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    self.pending_crit = Some((side, slot));
+                    if let Some((side, slot, _)) = parse_ident(parts[2]) {
+                        self.pending_crit = Some((side, slot));
+                    }
                 }
                 "-supereffective" if parts.len() >= 3 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mag = parts
-                        .get(3)
-                        .and_then(|s| s.trim().parse::<i8>().ok())
-                        .unwrap_or(1)
-                        .clamp(1, 2);
-                    self.pending_eff = Some((side, slot, mag));
+                    if let Some((side, slot, _)) = parse_ident(parts[2]) {
+                        let mag = parts
+                            .get(3)
+                            .and_then(|s| s.trim().parse::<i8>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 2);
+                        self.pending_eff = Some((side, slot, mag));
+                    }
                 }
                 "-resisted" if parts.len() >= 3 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mag = parts
-                        .get(3)
-                        .and_then(|s| s.trim().parse::<i8>().ok())
-                        .unwrap_or(1)
-                        .clamp(1, 2);
-                    self.pending_eff = Some((side, slot, -mag));
+                    if let Some((side, slot, _)) = parse_ident(parts[2]) {
+                        let mag = parts
+                            .get(3)
+                            .and_then(|s| s.trim().parse::<i8>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 2);
+                        self.pending_eff = Some((side, slot, -mag));
+                    }
                 }
                 "-miss" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let (ts, tsl, _) = parse_ident(parts[3]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
+                    let (Some((side, slot, _)), Some((ts, tsl, _))) =
+                        (parse_ident(parts[2]), parse_ident(parts[3]))
+                    else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
                     out.push(PkAIEvent::Miss {
                         side,
                         slot,
@@ -698,37 +944,47 @@ impl ShowdownAdapter {
                     });
                 }
                 "-immune" if parts.len() >= 3 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    self.maybe_emit_from_source(&parts, side, slot, mid, true, &mut out);
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    self.maybe_emit_from_source(&parts, Some((side, slot, mid)), true, &mut out);
                     let reason = parts
                         .get(3)
-                        .map(|s| s.replace("[from] ", ""))
+                        .map(|s| clean_source(s))
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "type".to_string());
                     out.push(PkAIEvent::Immune {
                         side,
                         slot,
                         mon_id: mid,
                         reason,
+                        move_id: if last_move_id.is_empty() {
+                            None
+                        } else {
+                            Some(last_move_id.clone())
+                        },
+                        attacker: last_move_actor,
                     });
                 }
                 "-activate" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
                     let raw_eff = parts[3].trim();
-                    let eff = to_id(
-                        &raw_eff
-                            .replace("move: ", "")
-                            .replace("ability: ", "")
-                            .replace("item: ", ""),
-                    );
+                    let eff = clean_source(raw_eff);
                     if let Some(item_raw) = raw_eff.strip_prefix("item: ") {
                         let it_id = to_id(item_raw);
                         let consumed = parts.iter().skip(4).any(|&p| p == "[consumed]");
                         if consumed {
-                            self.item_consumed[side as usize][mid as usize] = true;
+                            self.item_consumed[side.as_usize()][mid.as_usize()] = true;
                         }
-                        if consumed || !self.item_consumed[side as usize][mid as usize] {
+                        if consumed || !self.item_consumed[side.as_usize()][mid.as_usize()] {
                             out.push(PkAIEvent::RevealItem {
                                 side,
                                 slot,
@@ -745,7 +1001,8 @@ impl ShowdownAdapter {
                             if let Some(mv_name) = parts.get(4) {
                                 let mv_id = to_id(mv_name);
                                 if !mv_id.is_empty() && !mv_name.starts_with('[') {
-                                    let add = if self.active_ability[side as usize][slot as usize]
+                                    let add = if self.active_ability[side.as_usize()]
+                                        [slot.as_usize()]
                                         == "ripen"
                                     {
                                         20i8
@@ -754,7 +1011,7 @@ impl ShowdownAdapter {
                                     };
                                     if side == self.viewer_side {
                                         for (m, pp) in
-                                            self.own_move_pp[mid as usize].iter_mut().flatten()
+                                            self.own_move_pp[mid.as_usize()].iter_mut().flatten()
                                         {
                                             if *m == mv_id {
                                                 *pp = pp.saturating_add(add as u8);
@@ -775,7 +1032,7 @@ impl ShowdownAdapter {
                     } else if let Some(ab_raw) = raw_eff.strip_prefix("ability: ") {
                         let ab_id = to_id(ab_raw);
                         if !ab_id.is_empty() {
-                            self.active_ability[side as usize][slot as usize] = ab_id.clone();
+                            self.active_ability[side.as_usize()][slot.as_usize()] = ab_id.clone();
                             out.push(PkAIEvent::RevealAbility {
                                 side,
                                 slot,
@@ -783,12 +1040,13 @@ impl ShowdownAdapter {
                                 ability: ab_id,
                             });
                         }
-                    } else if eff == "eeriespell" {
+                    } else if eff == "eeriespell" || eff == "spite" {
                         if let (Some(mv_name), Some(ded_s)) = (parts.get(4), parts.get(5)) {
                             let mv_id = to_id(mv_name);
                             let ded = ded_s.trim().parse::<i8>().unwrap_or(3).abs();
                             if side == self.viewer_side {
-                                for (m, pp) in self.own_move_pp[mid as usize].iter_mut().flatten() {
+                                for (m, pp) in self.own_move_pp[mid.as_usize()].iter_mut().flatten()
+                                {
                                     if *m == mv_id {
                                         *pp = pp.saturating_sub(ded as u8);
                                         break;
@@ -810,6 +1068,9 @@ impl ShowdownAdapter {
                             mon_id: mid,
                             volatile: "partiallytrapped".to_string(),
                             active: true,
+                            detail: Some(eff.clone()),
+                            duration: None,
+                            sub_hp: None,
                         });
                     }
                     out.push(PkAIEvent::Activate {
@@ -820,15 +1081,26 @@ impl ShowdownAdapter {
                     });
                 }
                 "-damage" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
+                    let Some((side, slot, norm)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.resolve_existing_or_active(side, slot, &norm) else {
+                        continue;
+                    };
                     let (hp_n, hp_d, _) = parse_hp_status(parts[3]);
-                    self.last_hp[side as usize][mid as usize] = (hp_n, hp_d);
-                    self.maybe_emit_from_source(&parts, side, slot, mid, true, &mut out);
+                    self.last_hp[side.as_usize()][mid.as_usize()] = (hp_n, hp_d);
+                    self.maybe_emit_from_source(&parts, Some((side, slot, mid)), true, &mut out);
                     let src = parts
                         .get(4)
-                        .map(|s| s.replace("[from] ", ""))
+                        .map(|s| clean_source(s))
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "move".to_string());
+                    let source_ref = parts
+                        .iter()
+                        .skip(4)
+                        .find_map(|p| p.strip_prefix("[of] ").and_then(parse_ident))
+                        .map(|(s, sl, _)| TargetRef { side: s, slot: sl })
+                        .or(if src == "move" { last_move_actor } else { None });
                     let crit = if self.pending_crit == Some((side, slot)) {
                         self.pending_crit = None;
                         true
@@ -849,35 +1121,53 @@ impl ShowdownAdapter {
                         hp_num: hp_n,
                         hp_den: hp_d,
                         source: src,
+                        source_ref,
                         crit,
                         effectiveness: eff,
                     });
                 }
                 "-heal" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
+                    let Some((side, slot, norm)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.resolve_existing_or_active(side, slot, &norm) else {
+                        continue;
+                    };
                     let (hp_n, hp_d, _) = parse_hp_status(parts[3]);
-                    self.last_hp[side as usize][mid as usize] = (hp_n, hp_d);
-                    self.maybe_emit_from_source(&parts, side, slot, mid, true, &mut out);
+                    self.last_hp[side.as_usize()][mid.as_usize()] = (hp_n, hp_d);
+                    self.maybe_emit_from_source(&parts, Some((side, slot, mid)), true, &mut out);
                     let src = parts
                         .get(4)
-                        .map(|s| s.replace("[from] ", ""))
+                        .map(|s| clean_source(s))
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "heal".to_string());
-                    let src_id = to_id(&src.replace("move: ", ""));
-                    if src_id == "wish" {
-                        self.wish_turns_rem[side as usize] = 0;
+                    if src == "revivalblessing" {
+                        out.push(PkAIEvent::Revive {
+                            side,
+                            mon_id: mid,
+                            hp_num: hp_n,
+                            hp_den: hp_d,
+                        });
+                        continue;
+                    }
+                    if src == "wish" {
+                        self.wish_turns_rem[side.as_usize()][slot.as_usize()] = 0;
                         out.push(PkAIEvent::SlotCondition {
                             side,
                             slot,
                             condition: "wish".to_string(),
                             active: false,
+                            source_mon: None,
+                            duration: None,
                         });
-                    } else if src_id == "healingwish" {
+                    } else if src == "healingwish" || src == "lunardance" {
                         out.push(PkAIEvent::SlotCondition {
                             side,
                             slot,
-                            condition: "healingwish".to_string(),
+                            condition: src.clone(),
                             active: false,
+                            source_mon: None,
+                            duration: None,
                         });
                     }
                     out.push(PkAIEvent::Heal {
@@ -890,11 +1180,20 @@ impl ShowdownAdapter {
                     });
                 }
                 "-sethp" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
                     let (hp_n, hp_d, _) = parse_hp_status(parts[3]);
-                    let (prev_n, prev_d) = self.last_hp[side as usize][mid as usize];
-                    self.last_hp[side as usize][mid as usize] = (hp_n, hp_d);
+                    let (prev_n, prev_d) = self.last_hp[side.as_usize()][mid.as_usize()];
+                    self.last_hp[side.as_usize()][mid.as_usize()] = (hp_n, hp_d);
+                    let src = parts
+                        .get(4)
+                        .map(|s| clean_source(s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "sethp".to_string());
                     let lowered =
                         (hp_n as u32 * prev_d.max(1) as u32) < (prev_n as u32 * hp_d.max(1) as u32);
                     if lowered {
@@ -904,7 +1203,8 @@ impl ShowdownAdapter {
                             mon_id: mid,
                             hp_num: hp_n,
                             hp_den: hp_d,
-                            source: "painsplit".to_string(),
+                            source: src,
+                            source_ref: last_move_actor,
                             crit: false,
                             effectiveness: 0,
                         });
@@ -915,105 +1215,156 @@ impl ShowdownAdapter {
                             mon_id: mid,
                             hp_num: hp_n,
                             hp_den: hp_d,
-                            source: "painsplit".to_string(),
+                            source: src,
                         });
                     }
                 }
                 "-status" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    self.maybe_emit_from_source(&parts, side, slot, mid, true, &mut out);
-                    let st = parts[3].trim().to_string();
-                    self.last_status[side as usize][mid as usize] = st.clone();
-                    out.push(PkAIEvent::Status {
-                        side,
-                        slot,
-                        mon_id: mid,
-                        status: st,
-                        source: parts.get(4).copied().unwrap_or("move").to_string(),
-                    });
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    self.maybe_emit_from_source(&parts, Some((side, slot, mid)), true, &mut out);
+                    if let Ok(Some(st)) = MajorStatus::parse_opt(parts[3]) {
+                        self.last_status[side.as_usize()][mid.as_usize()] = Some(st);
+                        let source = parts
+                            .get(4)
+                            .map(|s| clean_source(s))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "move".to_string());
+                        out.push(PkAIEvent::Status {
+                            side,
+                            slot,
+                            mon_id: mid,
+                            status: st,
+                            source,
+                            duration: None,
+                        });
+                    }
                 }
                 "-curestatus" if parts.len() >= 4 => {
-                    let (side, slot, norm) = parse_ident(parts[2]);
-                    let mid = self.resolve_existing_or_active(side, slot, &norm);
-                    self.maybe_emit_from_source(&parts, side, slot, mid, true, &mut out);
-                    self.last_status[side as usize][mid as usize].clear();
-                    out.push(PkAIEvent::CureStatus {
-                        side,
-                        slot,
-                        mon_id: mid,
-                        status: parts[3].trim().to_string(),
-                        source: "cure".to_string(),
-                    });
+                    let Some((side, slot, norm)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.resolve_existing_or_active(side, slot, &norm) else {
+                        continue;
+                    };
+                    self.maybe_emit_from_source(&parts, Some((side, slot, mid)), true, &mut out);
+                    self.last_status[side.as_usize()][mid.as_usize()] = None;
+                    if let Ok(Some(st)) = MajorStatus::parse_opt(parts[3]) {
+                        let source = parts
+                            .get(4)
+                            .map(|s| clean_source(s))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "cure".to_string());
+                        out.push(PkAIEvent::CureStatus {
+                            side,
+                            slot,
+                            mon_id: mid,
+                            status: st,
+                            source,
+                        });
+                    }
                 }
                 "cant" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
                     out.push(PkAIEvent::Cant {
                         side,
                         slot,
                         mon_id: mid,
-                        reason: to_id(&parts[3].replace("move: ", "").replace("ability: ", "")),
+                        reason: clean_source(parts[3]),
                     });
                 }
                 "-boost" | "-unboost" if parts.len() >= 5 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    self.maybe_emit_from_source(&parts, side, slot, mid, true, &mut out);
-                    if let Ok(mag) = parts[4].trim().parse::<i8>() {
-                        let delta = if tag == "-boost" { mag } else { -mag }.clamp(-6, 6);
-                        if let Some(si) = stat_str_to_idx(parts[3]) {
-                            let b = &mut self.active_boosts[side as usize][slot as usize][si];
-                            *b = (*b + delta).clamp(-6, 6);
-                        }
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    self.maybe_emit_from_source(&parts, Some((side, slot, mid)), true, &mut out);
+                    if let (Ok(stat), Ok(mag)) = (
+                        StatStage::from_showdown_id(parts[3]),
+                        parts[4].trim().parse::<i8>(),
+                    ) {
+                        let raw_delta = if tag == "-boost" { mag } else { -mag };
+                        let delta = BoostStage::clamped(raw_delta);
+                        let b =
+                            &mut self.active_boosts[side.as_usize()][slot.as_usize()][stat.index()];
+                        *b = BoostStage::clamped(b.as_i8() + delta.as_i8());
+                        let source = parts
+                            .get(5)
+                            .map(|s| clean_source(s))
+                            .filter(|s| !s.is_empty());
                         out.push(PkAIEvent::Boost {
                             side,
                             slot,
                             mon_id: mid,
-                            stat: parts[3].trim().to_string(),
+                            stat,
                             delta,
+                            source,
                         });
                     }
                 }
                 "-setboost" if parts.len() >= 5 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    self.maybe_emit_from_source(&parts, side, slot, mid, true, &mut out);
-                    if let (Some(si), Ok(val)) =
-                        (stat_str_to_idx(parts[3]), parts[4].trim().parse::<i8>())
-                    {
-                        self.active_boosts[side as usize][slot as usize][si] = val.clamp(-6, 6);
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    self.maybe_emit_from_source(&parts, Some((side, slot, mid)), true, &mut out);
+                    if let (Ok(stat), Ok(val)) = (
+                        StatStage::from_showdown_id(parts[3]),
+                        parts[4].trim().parse::<i8>(),
+                    ) {
+                        self.active_boosts[side.as_usize()][slot.as_usize()][stat.index()] =
+                            BoostStage::clamped(val);
                         out.push(PkAIEvent::SetBoosts {
                             side,
                             slot,
                             mon_id: mid,
-                            boosts: self.active_boosts[side as usize][slot as usize],
+                            boosts: self.active_boosts[side.as_usize()][slot.as_usize()],
                             source: "setboost".to_string(),
                         });
                     }
                 }
                 "-clearboost" if parts.len() >= 3 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    self.active_boosts[side as usize][slot as usize] = [0; 7];
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    self.active_boosts[side.as_usize()][slot.as_usize()] = [BoostStage::ZERO; 7];
                     out.push(PkAIEvent::SetBoosts {
                         side,
                         slot,
                         mon_id: mid,
-                        boosts: [0; 7],
+                        boosts: [BoostStage::ZERO; 7],
                         source: "clearboost".to_string(),
                     });
                 }
                 "-clearallboost" => {
-                    for s in 0..2u8 {
-                        for sl in 0..self.active_slots {
-                            self.active_boosts[s as usize][sl as usize] = [0; 7];
-                            if let Some(mid) = self.active_mon_id[s as usize][sl as usize] {
+                    for s_idx in 0..2u8 {
+                        let side = Side::new(s_idx).expect("s_idx < 2");
+                        for sl_idx in 0..self.shape.active_slots {
+                            let slot = Slot::new(sl_idx).expect("sl_idx < 2");
+                            self.active_boosts[side.as_usize()][slot.as_usize()] =
+                                [BoostStage::ZERO; 7];
+                            if let Some(mid) = self.active_mon(side, slot) {
                                 out.push(PkAIEvent::SetBoosts {
-                                    side: s,
-                                    slot: sl,
+                                    side,
+                                    slot,
                                     mon_id: mid,
-                                    boosts: [0; 7],
+                                    boosts: [BoostStage::ZERO; 7],
                                     source: "haze".to_string(),
                                 });
                             }
@@ -1021,41 +1372,54 @@ impl ShowdownAdapter {
                     }
                 }
                 "-clearnegativeboost" if parts.len() >= 3 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    for b in &mut self.active_boosts[side as usize][slot as usize] {
-                        if *b < 0 {
-                            *b = 0;
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    for b in &mut self.active_boosts[side.as_usize()][slot.as_usize()] {
+                        if b.as_i8() < 0 {
+                            *b = BoostStage::ZERO;
                         }
                     }
                     out.push(PkAIEvent::SetBoosts {
                         side,
                         slot,
                         mon_id: mid,
-                        boosts: self.active_boosts[side as usize][slot as usize],
+                        boosts: self.active_boosts[side.as_usize()][slot.as_usize()],
                         source: "clearnegativeboost".to_string(),
                     });
                 }
                 "-invertboost" if parts.len() >= 3 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    for b in &mut self.active_boosts[side as usize][slot as usize] {
-                        *b = -*b;
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    for b in &mut self.active_boosts[side.as_usize()][slot.as_usize()] {
+                        *b = BoostStage::clamped(-b.as_i8());
                     }
                     out.push(PkAIEvent::SetBoosts {
                         side,
                         slot,
                         mon_id: mid,
-                        boosts: self.active_boosts[side as usize][slot as usize],
+                        boosts: self.active_boosts[side.as_usize()][slot.as_usize()],
                         source: "topsyturvy".to_string(),
                     });
                 }
                 "-copyboost" if parts.len() >= 4 => {
-                    let (dst_s, dst_sl, _) = parse_ident(parts[2]);
-                    let (src_s, src_sl, _) = parse_ident(parts[3]);
-                    let dst_mid = self.active_mon_id[dst_s as usize][dst_sl as usize].unwrap_or(0);
-                    let copied = self.active_boosts[src_s as usize][src_sl as usize];
-                    self.active_boosts[dst_s as usize][dst_sl as usize] = copied;
+                    let (Some((dst_s, dst_sl, _)), Some((src_s, src_sl, _))) =
+                        (parse_ident(parts[2]), parse_ident(parts[3]))
+                    else {
+                        continue;
+                    };
+                    let Some(dst_mid) = self.active_mon(dst_s, dst_sl) else {
+                        continue;
+                    };
+                    let copied = self.active_boosts[src_s.as_usize()][src_sl.as_usize()];
+                    self.active_boosts[dst_s.as_usize()][dst_sl.as_usize()] = copied;
                     out.push(PkAIEvent::SetBoosts {
                         side: dst_s,
                         slot: dst_sl,
@@ -1065,40 +1429,51 @@ impl ShowdownAdapter {
                     });
                 }
                 "-swapboost" if parts.len() >= 4 => {
-                    let (s1, sl1, _) = parse_ident(parts[2]);
-                    let (s2, sl2, _) = parse_ident(parts[3]);
-                    let m1 = self.active_mon_id[s1 as usize][sl1 as usize].unwrap_or(0);
-                    let m2 = self.active_mon_id[s2 as usize][sl2 as usize].unwrap_or(0);
+                    let (Some((s1, sl1, _)), Some((s2, sl2, _))) =
+                        (parse_ident(parts[2]), parse_ident(parts[3]))
+                    else {
+                        continue;
+                    };
+                    let (Some(m1), Some(m2)) = (self.active_mon(s1, sl1), self.active_mon(s2, sl2))
+                    else {
+                        continue;
+                    };
                     let stats_filter: Vec<usize> = parts
                         .get(4)
                         .filter(|p| !p.starts_with('['))
-                        .map(|s| s.split(',').filter_map(stat_str_to_idx).collect())
+                        .map(|s| {
+                            s.split(',')
+                                .filter_map(|t| {
+                                    StatStage::from_showdown_id(t).ok().map(|st| st.index())
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default();
                     if stats_filter.is_empty() {
-                        let tmp = self.active_boosts[s1 as usize][sl1 as usize];
-                        self.active_boosts[s1 as usize][sl1 as usize] =
-                            self.active_boosts[s2 as usize][sl2 as usize];
-                        self.active_boosts[s2 as usize][sl2 as usize] = tmp;
+                        let tmp = self.active_boosts[s1.as_usize()][sl1.as_usize()];
+                        self.active_boosts[s1.as_usize()][sl1.as_usize()] =
+                            self.active_boosts[s2.as_usize()][sl2.as_usize()];
+                        self.active_boosts[s2.as_usize()][sl2.as_usize()] = tmp;
                     } else {
                         for si in stats_filter {
-                            let tmp = self.active_boosts[s1 as usize][sl1 as usize][si];
-                            self.active_boosts[s1 as usize][sl1 as usize][si] =
-                                self.active_boosts[s2 as usize][sl2 as usize][si];
-                            self.active_boosts[s2 as usize][sl2 as usize][si] = tmp;
+                            let tmp = self.active_boosts[s1.as_usize()][sl1.as_usize()][si];
+                            self.active_boosts[s1.as_usize()][sl1.as_usize()][si] =
+                                self.active_boosts[s2.as_usize()][sl2.as_usize()][si];
+                            self.active_boosts[s2.as_usize()][sl2.as_usize()][si] = tmp;
                         }
                     }
                     out.push(PkAIEvent::SetBoosts {
                         side: s1,
                         slot: sl1,
                         mon_id: m1,
-                        boosts: self.active_boosts[s1 as usize][sl1 as usize],
+                        boosts: self.active_boosts[s1.as_usize()][sl1.as_usize()],
                         source: "swapboost".to_string(),
                     });
                     out.push(PkAIEvent::SetBoosts {
                         side: s2,
                         slot: sl2,
                         mon_id: m2,
-                        boosts: self.active_boosts[s2 as usize][sl2 as usize],
+                        boosts: self.active_boosts[s2.as_usize()][sl2.as_usize()],
                         source: "swapboost".to_string(),
                     });
                 }
@@ -1106,67 +1481,88 @@ impl ShowdownAdapter {
                     if parts.iter().skip(3).any(|&p| p == "[upkeep]") {
                         continue;
                     }
-                    self.maybe_emit_from_source(&parts, 0, 0, 0, false, &mut out);
-                    let w = to_id(parts[2]);
-                    out.push(PkAIEvent::Weather {
-                        weather: if w == "none" { "none".to_string() } else { w },
-                        source: "ps".to_string(),
-                    });
-                }
-                "-fieldstart" if parts.len() >= 3 => {
-                    self.maybe_emit_from_source(&parts, 0, 0, 0, false, &mut out);
-                    let eff = to_id(&parts[2].replace("move: ", ""));
-                    if let Some(t) = eff.strip_suffix("terrain") {
-                        out.push(PkAIEvent::Terrain {
-                            terrain: t.to_string(),
-                            source: "ps".to_string(),
-                        });
-                    } else {
-                        out.push(PkAIEvent::FieldEffect {
-                            effect: eff,
-                            active: true,
+                    // No fabricated default owner when `[of]` is absent!
+                    self.maybe_emit_from_source(&parts, None, false, &mut out);
+                    if let Ok(weather) = Weather::from_showdown_id(parts[2]) {
+                        let source = parts
+                            .get(3)
+                            .map(|s| clean_source(s))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "ps".to_string());
+                        out.push(PkAIEvent::Weather {
+                            weather,
+                            source,
+                            duration: None,
                         });
                     }
                 }
+                "-fieldstart" if parts.len() >= 3 => {
+                    self.maybe_emit_from_source(&parts, None, false, &mut out);
+                    let eff = clean_source(parts[2]);
+                    if let Ok(terrain) = Terrain::from_showdown_id(&eff) {
+                        if terrain != Terrain::None {
+                            let source = parts
+                                .get(3)
+                                .map(|s| clean_source(s))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "ps".to_string());
+                            out.push(PkAIEvent::Terrain {
+                                terrain,
+                                source,
+                                duration: None,
+                            });
+                            continue;
+                        }
+                    }
+                    out.push(PkAIEvent::FieldEffect {
+                        effect: eff,
+                        active: true,
+                        duration: None,
+                    });
+                }
                 "-fieldend" if parts.len() >= 3 => {
-                    let eff = to_id(&parts[2].replace("move: ", ""));
+                    let eff = clean_source(parts[2]);
                     if eff.ends_with("terrain") {
                         out.push(PkAIEvent::Terrain {
-                            terrain: "none".to_string(),
+                            terrain: Terrain::None,
                             source: "expire".to_string(),
+                            duration: None,
                         });
                     } else {
                         out.push(PkAIEvent::FieldEffect {
                             effect: eff,
                             active: false,
+                            duration: None,
                         });
                     }
                 }
                 "-sidestart" | "-sideend" if parts.len() >= 4 => {
                     let side = if parts[2].trim().starts_with("p1") {
-                        0
+                        Side::P1
+                    } else if parts[2].trim().starts_with("p2") {
+                        Side::P2
                     } else {
-                        1
+                        continue;
                     };
-                    let cond = to_id(&parts[3].replace("move: ", ""));
+                    let cond = clean_source(parts[3]);
                     let layers = if tag == "-sidestart" {
                         match cond.as_str() {
                             "spikes" => {
-                                self.side_spikes[side as usize] =
-                                    (self.side_spikes[side as usize] + 1).min(3);
-                                self.side_spikes[side as usize]
+                                self.side_spikes[side.as_usize()] =
+                                    (self.side_spikes[side.as_usize()] + 1).min(3);
+                                self.side_spikes[side.as_usize()]
                             }
                             "toxicspikes" => {
-                                self.side_tspikes[side as usize] =
-                                    (self.side_tspikes[side as usize] + 1).min(2);
-                                self.side_tspikes[side as usize]
+                                self.side_tspikes[side.as_usize()] =
+                                    (self.side_tspikes[side.as_usize()] + 1).min(2);
+                                self.side_tspikes[side.as_usize()]
                             }
                             _ => 1,
                         }
                     } else {
                         match cond.as_str() {
-                            "spikes" => self.side_spikes[side as usize] = 0,
-                            "toxicspikes" => self.side_tspikes[side as usize] = 0,
+                            "spikes" => self.side_spikes[side.as_usize()] = 0,
+                            "toxicspikes" => self.side_tspikes[side.as_usize()] = 0,
                             _ => {}
                         }
                         0
@@ -1175,13 +1571,18 @@ impl ShowdownAdapter {
                         side,
                         condition: cond,
                         layers,
+                        duration: None,
                     });
                 }
                 "-ability" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
                     let ab_id = to_id(parts[3]);
-                    self.active_ability[side as usize][slot as usize] = ab_id.clone();
+                    self.active_ability[side.as_usize()][slot.as_usize()] = ab_id.clone();
 
                     let from_trace = parts.iter().skip(4).any(|&p| p == "[from] ability: Trace");
                     let is_change = from_trace
@@ -1198,8 +1599,6 @@ impl ShowdownAdapter {
                                 || p.starts_with("[from] ability: Receiver")
                                 || p.starts_with("[from] ability: Power of Alchemy")
                         });
-                    // Note: Showdown logs `|-ability|p1a: X|Intimidate|boost` or `|Stamina|boost`
-                    // where `parts[4] == "boost"` is NOT an old ability!
                     let old_ab = if is_change {
                         parts
                             .get(4)
@@ -1229,15 +1628,20 @@ impl ShowdownAdapter {
                         if from_trace {
                             for &p in parts.iter().skip(4) {
                                 if let Some(rest) = p.strip_prefix("[of] ") {
-                                    let (os, osl, norm) = parse_ident(rest);
-                                    let omid = self.resolve_existing_or_active(os, osl, &norm);
-                                    self.active_ability[os as usize][osl as usize] = ab_id.clone();
-                                    out.push(PkAIEvent::RevealAbility {
-                                        side: os,
-                                        slot: osl,
-                                        mon_id: omid,
-                                        ability: ab_id.clone(),
-                                    });
+                                    if let Some((os, osl, norm)) = parse_ident(rest) {
+                                        if let Some(omid) =
+                                            self.resolve_existing_or_active(os, osl, &norm)
+                                        {
+                                            self.active_ability[os.as_usize()][osl.as_usize()] =
+                                                ab_id.clone();
+                                            out.push(PkAIEvent::RevealAbility {
+                                                side: os,
+                                                slot: osl,
+                                                mon_id: omid,
+                                                ability: ab_id.clone(),
+                                            });
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1251,11 +1655,15 @@ impl ShowdownAdapter {
                     }
                 }
                 "-item" | "-enditem" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
                     let item = to_id(parts[3]);
                     let state = if tag == "-enditem" {
-                        self.item_consumed[side as usize][mid as usize] = true;
+                        self.item_consumed[side.as_usize()][mid.as_usize()] = true;
                         let is_removed = item == "airballoon"
                             || parts.iter().skip(4).any(|&p| {
                                 p.starts_with("[from] move: Knock Off")
@@ -1272,7 +1680,7 @@ impl ShowdownAdapter {
                             ItemState::Consumed
                         }
                     } else {
-                        self.item_consumed[side as usize][mid as usize] = false;
+                        self.item_consumed[side.as_usize()][mid.as_usize()] = false;
                         let is_tricked = parts.iter().skip(4).any(|&p| {
                             p.starts_with("[from] move: Trick")
                                 || p.starts_with("[from] move: Switcheroo")
@@ -1294,9 +1702,13 @@ impl ShowdownAdapter {
                     });
                 }
                 "-singlemove" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    let vol = to_id(&parts[3].replace("move: ", ""));
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    let vol = clean_source(parts[3]);
                     if vol == "destinybond" || vol == "glaiverush" {
                         out.push(PkAIEvent::Volatile {
                             side,
@@ -1304,52 +1716,101 @@ impl ShowdownAdapter {
                             mon_id: mid,
                             volatile: vol,
                             active: true,
+                            detail: None,
+                            duration: None,
+                            sub_hp: None,
                         });
                     }
                 }
                 "-start" | "-end" if parts.len() >= 4 => {
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    self.maybe_emit_from_source(&parts, side, slot, mid, true, &mut out);
-                    let vol = to_id(&parts[3].replace("move: ", "").replace("ability: ", ""));
-                    if tag == "-end" && parts.iter().skip(4).any(|&p| p == "[partiallytrapped]") {
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    self.maybe_emit_from_source(&parts, Some((side, slot, mid)), true, &mut out);
+                    let vol = clean_source(parts[3]);
+                    let active = tag == "-start";
+
+                    if !active && parts.iter().skip(4).any(|&p| p == "[partiallytrapped]") {
                         out.push(PkAIEvent::Volatile {
                             side,
                             slot,
                             mon_id: mid,
                             volatile: "partiallytrapped".to_string(),
                             active: false,
+                            detail: None,
+                            duration: None,
+                            sub_hp: None,
                         });
                         continue;
                     }
-                    if vol == "typechange" {
+                    if vol == "dynamax" {
+                        let gigantamax = parts.get(4).is_some_and(|p| to_id(p) == "gmax");
+                        out.push(PkAIEvent::Dynamax {
+                            side,
+                            slot,
+                            mon_id: mid,
+                            gigantamax,
+                            active,
+                        });
+                        continue;
+                    }
+                    if vol == "typechange" || vol == "typeadd" {
                         if let Some(t_str) = parts.get(4) {
-                            let types = t_str.split('/').map(|s| s.trim().to_string()).collect();
-                            out.push(PkAIEvent::TypeChange {
-                                side,
-                                slot,
-                                mon_id: mid,
-                                types,
-                            });
-                            continue;
+                            let types: Vec<PokeType> = t_str
+                                .split('/')
+                                .filter_map(|s| PokeType::from_showdown_id(s).ok())
+                                .collect();
+                            if !types.is_empty() {
+                                out.push(PkAIEvent::TypeChange {
+                                    side,
+                                    slot,
+                                    mon_id: mid,
+                                    types,
+                                    added: vol == "typeadd",
+                                });
+                                continue;
+                            }
                         }
                     }
+                    // Preserve structured detail argument for parameterized volatiles
+                    // (`Disable`, `Encore`, `Protosynthesis`, `Quark Drive`, `Stockpile`, `Commander`, etc.)
+                    let detail = parts
+                        .get(4)
+                        .filter(|p| !p.starts_with('[') && !p.trim().is_empty())
+                        .map(|p| to_id(p))
+                        .or_else(|| {
+                            parts
+                                .iter()
+                                .skip(4)
+                                .find_map(|p| p.strip_prefix("[of] "))
+                                .map(|s| s.trim().to_string())
+                        });
                     out.push(PkAIEvent::Volatile {
                         side,
                         slot,
                         mon_id: mid,
                         volatile: vol,
-                        active: tag == "-start",
+                        active,
+                        detail,
+                        duration: None,
+                        sub_hp: None,
                     });
                 }
                 "faint" if parts.len() >= 3 => {
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
                     self.pending_crit = None;
                     self.pending_eff = None;
-                    let (side, slot, _) = parse_ident(parts[2]);
-                    let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
-                    self.active_boosts[side as usize][slot as usize] = [0; 7];
-                    self.last_hp[side as usize][mid as usize].0 = 0;
-                    self.last_status[side as usize][mid as usize].clear();
+                    self.active_boosts[side.as_usize()][slot.as_usize()] = [BoostStage::ZERO; 7];
+                    self.last_hp[side.as_usize()][mid.as_usize()].0 = 0;
+                    self.last_status[side.as_usize()][mid.as_usize()] = None;
                     out.push(PkAIEvent::Faint {
                         side,
                         slot,
@@ -1359,25 +1820,27 @@ impl ShowdownAdapter {
                 "win" if parts.len() >= 3 => {
                     let name = parts[2].trim().to_ascii_lowercase();
                     let w = if !self.player_names[0].is_empty() && name == self.player_names[0] {
-                        0
+                        Some(Side::P1)
                     } else if !self.player_names[1].is_empty() && name == self.player_names[1] {
-                        1
+                        Some(Side::P2)
                     } else if name == "p1" || name == "player 1" {
-                        0
+                        Some(Side::P1)
+                    } else if name == "p2" || name == "player 2" {
+                        Some(Side::P2)
                     } else {
-                        1
+                        None
                     };
                     out.push(PkAIEvent::EndBattle {
-                        winner: Some(w),
+                        winner: w,
                         turns: self.turn,
-                        reason: "ko".to_string(),
+                        reason: EndReason::Ko,
                     });
                 }
                 "tie" => {
                     out.push(PkAIEvent::EndBattle {
                         winner: None,
                         turns: self.turn,
-                        reason: "tie".to_string(),
+                        reason: EndReason::Tie,
                     });
                 }
                 _ => {}
@@ -1386,13 +1849,15 @@ impl ShowdownAdapter {
 
         if let Some((ps, psl, pcond)) = pending_slot_cond.take() {
             if pcond == "wish" {
-                self.wish_turns_rem[ps as usize] = 2;
+                self.wish_turns_rem[ps.as_usize()][psl.as_usize()] = 2;
             }
             out.push(PkAIEvent::SlotCondition {
                 side: ps,
                 slot: psl,
                 condition: pcond,
                 active: true,
+                source_mon: None,
+                duration: None,
             });
         }
 
@@ -1413,19 +1878,19 @@ impl ShowdownAdapter {
     }
 
     /// Translate a quantized `singles_63` action index straight to Showdown syntax.
-    pub fn index_to_showdown(&self, phase: Phase, action_index: usize) -> Result<String, String> {
-        if phase == Phase::Turn && action_index < 8 && self.last_single_move_request {
+    pub fn index_to_showdown(&self, phase: Phase, action_index: usize) -> Result<String> {
+        if phase == Phase::Turn && action_index < 8 && self.last_single_move_request[0] {
             return Ok("move 1".to_string());
         }
-        let gimmick = match self.ruleset.gimmick {
-            GimmickRule::TeraOnly => GimmickChoice::Tera,
-            _ => GimmickChoice::Mega,
-        };
         let act = match phase {
-            Phase::TeamPreview => decode_singles_preview_action(action_index)
-                .ok_or_else(|| format!("invalid preview action index {action_index}"))?,
-            _ => decode_singles_battle_action_with_gimmick(action_index, gimmick)
-                .ok_or_else(|| format!("invalid battle action index {action_index}"))?,
+            Phase::TeamPreview => {
+                singles_63::decode_preview_action(action_index).ok_or_else(|| {
+                    PkAIError::InvalidAction(format!("invalid preview action index {action_index}"))
+                })?
+            }
+            _ => singles_63::decode_battle_action(action_index, self.ruleset.gimmick).ok_or_else(
+                || PkAIError::InvalidAction(format!("invalid battle action index {action_index}")),
+            )?,
         };
         pkai_to_showdown_choice(&act, &self.own_party_order)
     }
@@ -1433,7 +1898,7 @@ impl ShowdownAdapter {
     fn emit_preview(&mut self, out: &mut Vec<PkAIEvent>, req: Option<&serde_json::Value>) {
         self.preview_emitted = true;
         let own_side = self.viewer_side;
-        let opp_side = 1 - own_side;
+        let opp_side = own_side.opponent();
         let mut own_team = Vec::new();
 
         if let Some(mons) = req
@@ -1442,14 +1907,15 @@ impl ShowdownAdapter {
             .and_then(|p| p.as_array())
         {
             for (idx, p) in mons.iter().take(6).enumerate() {
-                let mid = idx as u8;
-                let (sp, lv, gen) = parse_details(p["details"].as_str().unwrap_or(""));
-                let (_, _, norm) = parse_ident(p["ident"].as_str().unwrap_or(""));
-                self.ident_to_mon.insert((own_side, norm), mid);
-                let (hp_n, hp_d, st_str) =
+                let mid = MonId::new(idx as u8).expect("idx < 6");
+                let (sp, _, lv, gen) = parse_details(p["details"].as_str().unwrap_or(""));
+                if let Some((_, _, norm)) = parse_ident(p["ident"].as_str().unwrap_or("")) {
+                    self.ident_to_mon.insert((own_side, norm), mid);
+                }
+                let (hp_n, hp_d, st_opt) =
                     parse_hp_status(p["condition"].as_str().unwrap_or("100/100"));
-                self.last_hp[own_side as usize][mid as usize] = (hp_n, hp_d);
-                self.last_status[own_side as usize][mid as usize] = st_str;
+                self.last_hp[own_side.as_usize()][mid.as_usize()] = (hp_n, hp_d);
+                self.last_status[own_side.as_usize()][mid.as_usize()] = st_opt;
                 let st = &p["stats"];
                 let stats_arr = [
                     hp_d,
@@ -1459,79 +1925,79 @@ impl ShowdownAdapter {
                     st["spd"].as_u64().unwrap_or(0) as u16,
                     st["spe"].as_u64().unwrap_or(0) as u16,
                 ];
-                self.own_known_stats[mid as usize] = Some(stats_arr);
+                self.own_known_stats[mid.as_usize()] = Some(stats_arr);
                 let ability = p
                     .get("baseAbility")
                     .or_else(|| p.get("ability"))
                     .and_then(|v| v.as_str())
                     .map(to_id);
                 let item = p.get("item").and_then(|v| v.as_str()).map(to_id);
-                let tera_type = p.get("teraType").and_then(|v| v.as_str()).map(String::from);
+                let tera_type = p
+                    .get("teraType")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| PokeType::from_showdown_id(s).ok());
                 let moves = p.get("moves").and_then(|v| v.as_array()).map(|arr| {
                     arr.iter()
                         .filter_map(|m| m.as_str().map(to_id))
                         .collect::<Vec<_>>()
                 });
-                own_team.push(PreviewMon {
-                    mon_id: mid,
-                    species: sp,
-                    level: lv,
-                    gender: gen,
-                    ability,
-                    item,
-                    nature: None,
-                    sp: None,
-                    evs: None,
-                    ivs: None,
-                    tera_type,
-                    stats: Some(stats_arr),
-                    moves,
-                });
+                let mut pm = PreviewMon::public(mid, sp, lv, gen);
+                pm.ability = ability;
+                pm.item = item;
+                pm.tera_type = tera_type;
+                pm.stats = Some(stats_arr);
+                pm.moves = moves;
+                own_team.push(pm);
             }
         } else {
-            for pm in &self.preview_meta[own_side as usize] {
-                own_team.push(PreviewMon {
-                    mon_id: pm.mon_id,
-                    species: pm.species.clone(),
-                    level: pm.level,
-                    gender: pm.gender.clone(),
-                    ability: None,
-                    item: None,
-                    nature: None,
-                    sp: None,
-                    evs: None,
-                    ivs: None,
-                    tera_type: None,
-                    stats: None,
-                    moves: None,
-                });
+            for pm in &self.preview_meta[own_side.as_usize()] {
+                own_team.push(PreviewMon::public(
+                    pm.mon_id,
+                    pm.species.clone(),
+                    pm.level,
+                    pm.gender,
+                ));
             }
         }
 
-        let opp_team: Vec<PreviewMon> = self.preview_meta[opp_side as usize]
+        // Populate opponent Team Preview (respecting OTS `|showteam|` if open_team_sheets == true!)
+        let ots_opp = &self.ots_sheets[opp_side.as_usize()];
+        let mut used_ots = vec![false; ots_opp.len()];
+        let opp_team: Vec<PreviewMon> = self.preview_meta[opp_side.as_usize()]
             .iter()
-            .map(|pm| PreviewMon {
-                mon_id: pm.mon_id,
-                species: pm.species.clone(),
-                level: pm.level,
-                gender: pm.gender.clone(),
-                ability: None,
-                item: None,
-                nature: None,
-                sp: None,
-                evs: None,
-                ivs: None,
-                tera_type: None,
-                stats: None,
-                moves: None,
+            .map(|pm| {
+                let mut out_mon =
+                    PreviewMon::public(pm.mon_id, pm.species.clone(), pm.level, pm.gender);
+                if self.open_team_sheets && !ots_opp.is_empty() {
+                    let matched_idx = ots_opp
+                        .iter()
+                        .enumerate()
+                        .position(|(i, e)| !used_ots[i] && e.species == pm.species)
+                        .or_else(|| {
+                            ots_opp.iter().enumerate().position(|(i, e)| {
+                                !used_ots[i] && e.base_species == pm.base_species
+                            })
+                        });
+                    if let Some(oi) = matched_idx {
+                        used_ots[oi] = true;
+                        let sheet = &ots_opp[oi];
+                        out_mon.ability = sheet.ability.clone();
+                        out_mon.item = sheet.item.clone();
+                        out_mon.moves = sheet.moves.clone();
+                        out_mon.tera_type = sheet.tera_type;
+                        out_mon.gigantamax = sheet.gigantamax;
+                    }
+                }
+                out_mon
             })
             .collect();
 
-        out.push(PkAIEvent::TeamPreview {
-            own_side,
-            own_team,
-            opp_team,
-        });
+        let teams = if own_side == Side::P1 {
+            [own_team, opp_team]
+        } else {
+            [opp_team, own_team]
+        };
+        out.push(PkAIEvent::TeamPreview { teams });
     }
 
     fn translate_request(
@@ -1544,92 +2010,89 @@ impl ShowdownAdapter {
             .and_then(|s| s.get("pokemon"))
             .and_then(|p| p.as_array());
 
-        let mut party_order = Vec::new();
+        let mut party_order: Vec<MonId> = Vec::new();
         let mut legal_switch_mask: u8 = 0;
         let mut legal_revive_mask: u8 = 0;
-        let mut active_mon_ids = Vec::new();
-        let mut own_stats_updates = Vec::new();
+        let mut active_mon_ids: Vec<MonId> = Vec::new();
+        let mut own_stats_updates: Vec<(MonId, [u16; 6])> = Vec::new();
+        let mut own_move_pp_updates: Vec<(MonId, Vec<(String, u8)>)> = Vec::new();
 
         if let Some(mons) = side_mons {
             for p in mons {
-                let (sp, _, _) = parse_details(p["details"].as_str().unwrap_or(""));
-                let (_, _, norm) = parse_ident(p["ident"].as_str().unwrap_or(""));
-                let mid = self.resolve_mon_id(self.viewer_side, &norm, &sp);
+                let (sp, base_sp, _, _) = parse_details(p["details"].as_str().unwrap_or(""));
+                let norm = parse_ident(p["ident"].as_str().unwrap_or(""))
+                    .map(|(_, _, n)| n)
+                    .unwrap_or_default();
+                let mid = self.resolve_mon_id(self.viewer_side, &norm, &sp, &base_sp);
                 party_order.push(mid);
                 let is_active = p.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
                 let cond = p.get("condition").and_then(|v| v.as_str()).unwrap_or("");
-                let (hp_n, hp_d, st_str) = parse_hp_status(cond);
+                let (hp_n, hp_d, st_opt) = parse_hp_status(cond);
                 if is_active {
                     active_mon_ids.push(mid);
                 } else if cond.starts_with('0') {
-                    if mid < 6 {
-                        legal_revive_mask |= 1u8 << mid;
-                    }
-                } else if mid < 6 {
-                    legal_switch_mask |= 1u8 << mid;
+                    legal_revive_mask |= mid.bit();
+                } else {
+                    legal_switch_mask |= mid.bit();
                     // Silent bench heals/cures (Regenerator / Natural Cure) visible ONLY to own viewer!
-                    let (prev_n, prev_d) = self.last_hp[self.viewer_side as usize][mid as usize];
+                    let (prev_n, prev_d) =
+                        self.last_hp[self.viewer_side.as_usize()][mid.as_usize()];
                     if hp_d > 0 && prev_d == hp_d && hp_n > prev_n {
-                        self.last_hp[self.viewer_side as usize][mid as usize] = (hp_n, hp_d);
+                        self.last_hp[self.viewer_side.as_usize()][mid.as_usize()] = (hp_n, hp_d);
                         out.push(PkAIEvent::Heal {
                             side: self.viewer_side,
-                            slot: 0,
+                            slot: Slot::A,
                             mon_id: mid,
                             hp_num: hp_n,
                             hp_den: hp_d,
                             source: "regenerator".to_string(),
                         });
                     }
-                    let prev_st = self.last_status[self.viewer_side as usize][mid as usize].clone();
-                    if !prev_st.is_empty() && st_str.is_empty() {
-                        self.last_status[self.viewer_side as usize][mid as usize].clear();
+                    let prev_st = self.last_status[self.viewer_side.as_usize()][mid.as_usize()];
+                    if let (Some(old_st), None) = (prev_st, st_opt) {
+                        self.last_status[self.viewer_side.as_usize()][mid.as_usize()] = None;
                         out.push(PkAIEvent::CureStatus {
                             side: self.viewer_side,
-                            slot: 0,
+                            slot: Slot::A,
                             mon_id: mid,
-                            status: prev_st,
+                            status: old_st,
                             source: "naturalcure".to_string(),
                         });
                     }
                 }
                 // Post-Mega / post-FormeChange exact stat updates for own party
-                if mid < 6 {
-                    if let Some(st) = p.get("stats").and_then(|v| v.as_object()) {
-                        let base_hp = self.own_known_stats[mid as usize]
-                            .map(|s| s[0])
-                            .unwrap_or(if cond.starts_with('0') { 100 } else { hp_d });
-                        let cur_stats = [
-                            base_hp,
-                            st.get("atk").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
-                            st.get("def").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
-                            st.get("spa").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
-                            st.get("spd").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
-                            st.get("spe").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
-                        ];
-                        if cur_stats[1] > 0 && self.own_known_stats[mid as usize] != Some(cur_stats)
-                        {
-                            self.own_known_stats[mid as usize] = Some(cur_stats);
-                            own_stats_updates.push((mid, cur_stats));
-                        }
+                if let Some(st) = p.get("stats").and_then(|v| v.as_object()) {
+                    let base_hp = self.own_known_stats[mid.as_usize()]
+                        .map(|s| s[0])
+                        .unwrap_or(if cond.starts_with('0') { 100 } else { hp_d });
+                    let cur_stats = [
+                        base_hp,
+                        st.get("atk").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+                        st.get("def").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+                        st.get("spa").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+                        st.get("spd").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+                        st.get("spe").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+                    ];
+                    if cur_stats[1] > 0 && self.own_known_stats[mid.as_usize()] != Some(cur_stats) {
+                        self.own_known_stats[mid.as_usize()] = Some(cur_stats);
+                        own_stats_updates.push((mid, cur_stats));
                     }
                 }
             }
         }
         self.own_party_order = party_order.clone();
 
-        // Reconcile exact own active PP against Showdown's authoritative `req.active[slot].moves`
+        // Reconcile exact own active PP & detect Transform/Mimic moveset changes!
         if let Some(active_arr) = req.get("active").and_then(|a| a.as_array()) {
             for (slot_i, info) in active_arr
                 .iter()
-                .take(self.active_slots as usize)
+                .take(self.shape.active_slots as usize)
                 .enumerate()
             {
+                let slot = Slot::new(slot_i as u8).expect("slot_i < 2");
                 let Some(&mid) = active_mon_ids.get(slot_i) else {
                     continue;
                 };
-                if mid >= 6 {
-                    continue;
-                }
                 if let Some(moves) = info.get("moves").and_then(|m| m.as_array()) {
                     if moves.len() == 1
                         && matches!(
@@ -1639,6 +2102,11 @@ impl ShowdownAdapter {
                     {
                         continue;
                     }
+                    let mut parsed_moves: Vec<(String, u8)> = Vec::new();
+                    let mut moveset_changed = false;
+                    let had_prev_moves =
+                        self.own_move_pp[mid.as_usize()].iter().any(Option::is_some);
+
                     for (ms, m) in moves.iter().take(4).enumerate() {
                         let mv_id = m
                             .get("id")
@@ -1657,28 +2125,44 @@ impl ShowdownAdapter {
                         if mv_id.is_empty() {
                             continue;
                         }
-                        if let Some((ref prev_id, prev_pp)) = self.own_move_pp[mid as usize][ms] {
-                            if *prev_id == mv_id && prev_pp != req_pp {
+                        parsed_moves.push((mv_id.clone(), req_pp));
+                        if let Some((ref prev_id, prev_pp)) = self.own_move_pp[mid.as_usize()][ms] {
+                            if *prev_id != mv_id {
+                                moveset_changed = true;
+                            } else if prev_pp != req_pp {
                                 let delta = (req_pp as i16 - prev_pp as i16).clamp(-64, 64) as i8;
                                 out.push(PkAIEvent::PpChange {
                                     side: self.viewer_side,
-                                    slot: slot_i as u8,
+                                    slot,
                                     mon_id: mid,
                                     move_id: mv_id.clone(),
                                     delta,
                                 });
                             }
+                        } else if had_prev_moves {
+                            moveset_changed = true;
                         } else if req_pp != req_maxpp {
                             let delta = (req_pp as i16 - req_maxpp as i16).clamp(-64, 64) as i8;
                             out.push(PkAIEvent::PpChange {
                                 side: self.viewer_side,
-                                slot: slot_i as u8,
+                                slot,
                                 mon_id: mid,
                                 move_id: mv_id.clone(),
                                 delta,
                             });
                         }
-                        self.own_move_pp[mid as usize][ms] = Some((mv_id, req_pp));
+                        self.own_move_pp[mid.as_usize()][ms] = Some((mv_id, req_pp));
+                    }
+                    if moveset_changed && !parsed_moves.is_empty() {
+                        out.push(PkAIEvent::MoveSetChange {
+                            side: self.viewer_side,
+                            slot,
+                            mon_id: mid,
+                            moves: parsed_moves.clone(),
+                        });
+                    }
+                    if !parsed_moves.is_empty() {
+                        own_move_pp_updates.push((mid, parsed_moves));
                     }
                 }
             }
@@ -1690,7 +2174,7 @@ impl ShowdownAdapter {
                 phase: Phase::ForceSwitch,
                 actor: self.viewer_side,
                 needs_action: false,
-                active_slots: self.active_slots,
+                shape: self.shape,
                 slot_requests: Vec::new(),
                 legal_switch_mask: 0,
                 legal_revive_mask: 0,
@@ -1698,6 +2182,7 @@ impl ShowdownAdapter {
                 brought_mon_ids: party_order,
                 legal_actions: vec![PkAIAction::Noop],
                 own_stats: own_stats_updates,
+                own_move_pp: own_move_pp_updates,
             };
         }
 
@@ -1707,19 +2192,17 @@ impl ShowdownAdapter {
             .unwrap_or(false)
         {
             let mut legal = Vec::new();
-            if self.active_slots == 1 && self.bring_size == 3 {
+            if self.shape.is_singles() && self.shape.bring_size == 3 {
                 let n = party_order.len().min(6) as u8;
-                for a in 0..n {
-                    for b in 0..n {
-                        if b == a {
-                            continue;
-                        }
-                        for c in 0..n {
-                            if c == a || c == b {
-                                continue;
-                            }
+                for idx in 0..singles_63::PREVIEW_ACTION_DIM {
+                    if let Some([a, b, c]) = singles_63::preview_index_to_order(idx) {
+                        if a < n && b < n && c < n {
                             legal.push(PkAIAction::TeamSelect {
-                                order: vec![a, b, c],
+                                order: vec![
+                                    MonId::new(a).unwrap(),
+                                    MonId::new(b).unwrap(),
+                                    MonId::new(c).unwrap(),
+                                ],
                             });
                         }
                     }
@@ -1730,7 +2213,7 @@ impl ShowdownAdapter {
                 phase: Phase::TeamPreview,
                 actor: self.viewer_side,
                 needs_action: true,
-                active_slots: self.active_slots,
+                shape: self.shape,
                 slot_requests: Vec::new(),
                 legal_switch_mask: 0,
                 legal_revive_mask: 0,
@@ -1738,6 +2221,7 @@ impl ShowdownAdapter {
                 brought_mon_ids: Vec::new(),
                 legal_actions: legal,
                 own_stats: Vec::new(),
+                own_move_pp: Vec::new(),
             };
         }
 
@@ -1747,10 +2231,15 @@ impl ShowdownAdapter {
                     .any(|p| p.get("reviving").and_then(|v| v.as_bool()).unwrap_or(false))
             });
             let mut slot_requests = Vec::new();
-            for (slot_i, flag) in fs_arr.iter().take(2).enumerate() {
+            for (slot_i, flag) in fs_arr
+                .iter()
+                .take(self.shape.active_slots as usize)
+                .enumerate()
+            {
+                let slot = Slot::new(slot_i as u8).expect("slot_i < 2");
                 let fs = flag.as_bool().unwrap_or(false);
                 slot_requests.push(SlotRequest {
-                    slot: slot_i as u8,
+                    slot,
                     mon_id: active_mon_ids.get(slot_i).copied(),
                     force_switch: fs,
                     can_revive: fs && is_reviving,
@@ -1758,21 +2247,23 @@ impl ShowdownAdapter {
                 });
             }
             let mut legal = Vec::new();
-            if self.active_slots == 1 {
+            if self.shape.is_singles() {
                 if is_reviving {
-                    for mid in 0..6u8 {
-                        if (legal_revive_mask & (1u8 << mid)) != 0 {
+                    for m in 0..6u8 {
+                        let mid = MonId::new(m).unwrap();
+                        if (legal_revive_mask & mid.bit()) != 0 {
                             legal.push(PkAIAction::Revive {
-                                slot: 0,
+                                slot: Slot::A,
                                 to_mon: mid,
                             });
                         }
                     }
                 } else {
-                    for mid in 0..6u8 {
-                        if (legal_switch_mask & (1u8 << mid)) != 0 {
+                    for m in 0..6u8 {
+                        let mid = MonId::new(m).unwrap();
+                        if (legal_switch_mask & mid.bit()) != 0 {
                             legal.push(PkAIAction::Switch {
-                                slot: 0,
+                                slot: Slot::A,
                                 to_mon: mid,
                             });
                         }
@@ -1787,7 +2278,7 @@ impl ShowdownAdapter {
                 phase: Phase::ForceSwitch,
                 actor: self.viewer_side,
                 needs_action: true,
-                active_slots: self.active_slots,
+                shape: self.shape,
                 slot_requests,
                 legal_switch_mask: if is_reviving { 0 } else { legal_switch_mask },
                 legal_revive_mask: if is_reviving { legal_revive_mask } else { 0 },
@@ -1795,6 +2286,7 @@ impl ShowdownAdapter {
                 brought_mon_ids: party_order,
                 legal_actions: legal,
                 own_stats: own_stats_updates,
+                own_move_pp: own_move_pp_updates,
             };
         }
 
@@ -1803,31 +2295,63 @@ impl ShowdownAdapter {
             .and_then(|a| a.as_array())
             .cloned()
             .unwrap_or_default();
-        self.last_single_move_request = active_arr
-            .first()
-            .and_then(|info| info.get("moves"))
-            .and_then(|m| m.as_array())
-            .is_some_and(|m| m.len() == 1);
+        self.last_single_move_request = [false; 2];
 
         let mut slot_requests = Vec::new();
-        for (slot_i, info) in active_arr
-            .iter()
-            .take(self.active_slots as usize)
-            .enumerate()
-        {
+        for slot_i in 0..self.shape.active_slots as usize {
+            let slot = Slot::new(slot_i as u8).expect("slot_i < 2");
+            let Some(info) = active_arr.get(slot_i) else {
+                // Missing active slot (e.g. only 1 mon remaining in late-game Doubles) -> legal `pass`
+                slot_requests.push(SlotRequest {
+                    slot,
+                    mon_id: None,
+                    can_pass: true,
+                    ..Default::default()
+                });
+                continue;
+            };
+            if info.is_null() {
+                slot_requests.push(SlotRequest {
+                    slot,
+                    mon_id: active_mon_ids.get(slot_i).copied(),
+                    can_pass: true,
+                    ..Default::default()
+                });
+                continue;
+            }
+
             let can_mega = info
                 .get("canMegaEvo")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let can_tera = info.get("canTerastallize").is_some();
+            let can_dynamax = info
+                .get("canDynamax")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut zmove_mask = 0u8;
+            if let Some(zm) = info.get("canZMove").and_then(|v| v.as_array()) {
+                for (zi, entry) in zm.iter().take(4).enumerate() {
+                    if !entry.is_null() {
+                        zmove_mask |= 1u8 << zi;
+                    }
+                }
+            }
+            let can_zmove = zmove_mask != 0;
             let mut trapped = info
                 .get("trapped")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let mut legal_move_mask = 0u8;
+            let mut move_target_masks = [target_mask::AUTO; 4];
             let mut can_struggle = false;
+            let mut can_pass = false;
+
             if let Some(moves) = info.get("moves").and_then(|m| m.as_array()) {
-                if moves.len() == 1
+                self.last_single_move_request[slot_i] = moves.len() == 1;
+                if moves.is_empty() {
+                    can_pass = true;
+                } else if moves.len() == 1
                     && moves[0].get("id").and_then(|v| v.as_str()) == Some("struggle")
                 {
                     can_struggle = true;
@@ -1837,7 +2361,6 @@ impl ShowdownAdapter {
                     legal_move_mask = 1u8;
                     trapped = true;
                 } else if moves.len() == 1 {
-                    // Locked multi-turn move (Outrage/Thrash/Petal Dance/Raging Fury): map to actual move slot!
                     trapped = true;
                     let locked_id = moves[0]
                         .get("id")
@@ -1849,8 +2372,9 @@ impl ShowdownAdapter {
                         .and_then(|&mid| {
                             side_mons.and_then(|sm| {
                                 sm.iter().find_map(|p| {
-                                    let (_, _, norm) =
-                                        parse_ident(p["ident"].as_str().unwrap_or(""));
+                                    let norm = parse_ident(p["ident"].as_str().unwrap_or(""))
+                                        .map(|(_, _, n)| n)
+                                        .unwrap_or_default();
                                     if self.ident_to_mon.get(&(self.viewer_side, norm))
                                         == Some(&mid)
                                     {
@@ -1874,61 +2398,93 @@ impl ShowdownAdapter {
                     for (ms, m) in moves.iter().take(4).enumerate() {
                         if !m.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false) {
                             legal_move_mask |= 1u8 << ms;
+                            let target_str = m.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                            move_target_masks[ms] = target_mask::from_showdown_target(
+                                target_str,
+                                slot_i as u8,
+                                self.shape.active_slots,
+                            );
                         }
                     }
                 }
+            } else {
+                // Commander-eaten Tatsugiri sends an active slot object with no `moves` array
+                can_pass = true;
             }
             slot_requests.push(SlotRequest {
-                slot: slot_i as u8,
+                slot,
                 mon_id: active_mon_ids.get(slot_i).copied(),
                 force_switch: false,
+                can_pass,
                 can_mega,
                 can_tera,
+                can_dynamax,
+                can_zmove,
+                zmove_mask,
                 trapped,
                 legal_move_mask,
+                move_target_masks,
                 can_struggle,
                 can_revive: false,
             });
         }
 
         let mut legal = Vec::new();
-        if self.active_slots == 1 {
+        if self.shape.is_singles() {
             if let Some(sr) = slot_requests.first() {
                 if sr.can_struggle {
-                    legal.push(PkAIAction::Struggle { slot: 0 });
+                    legal.push(PkAIAction::Struggle { slot: Slot::A });
                 } else {
                     for ms in 0..4u8 {
-                        if (sr.legal_move_mask & (1u8 << ms)) != 0 {
+                        let move_slot = MoveSlot::new(ms).unwrap();
+                        if (sr.legal_move_mask & move_slot.bit()) != 0 {
                             legal.push(PkAIAction::Move {
-                                slot: 0,
-                                move_slot: ms,
+                                slot: Slot::A,
+                                move_slot,
                                 gimmick: GimmickChoice::None,
-                                target: TargetSlot::None,
+                                target: crate::event::TargetSlot::None,
                             });
                             if sr.can_mega {
                                 legal.push(PkAIAction::Move {
-                                    slot: 0,
-                                    move_slot: ms,
+                                    slot: Slot::A,
+                                    move_slot,
                                     gimmick: GimmickChoice::Mega,
-                                    target: TargetSlot::None,
+                                    target: crate::event::TargetSlot::None,
                                 });
                             }
                             if sr.can_tera {
                                 legal.push(PkAIAction::Move {
-                                    slot: 0,
-                                    move_slot: ms,
+                                    slot: Slot::A,
+                                    move_slot,
                                     gimmick: GimmickChoice::Tera,
-                                    target: TargetSlot::None,
+                                    target: crate::event::TargetSlot::None,
+                                });
+                            }
+                            if sr.can_dynamax {
+                                legal.push(PkAIAction::Move {
+                                    slot: Slot::A,
+                                    move_slot,
+                                    gimmick: GimmickChoice::Dynamax,
+                                    target: crate::event::TargetSlot::None,
+                                });
+                            }
+                            if sr.can_zmove && (sr.zmove_mask & move_slot.bit()) != 0 {
+                                legal.push(PkAIAction::Move {
+                                    slot: Slot::A,
+                                    move_slot,
+                                    gimmick: GimmickChoice::Zmove,
+                                    target: crate::event::TargetSlot::None,
                                 });
                             }
                         }
                     }
                 }
                 if !sr.trapped {
-                    for mid in 0..6u8 {
-                        if (legal_switch_mask & (1u8 << mid)) != 0 {
+                    for m in 0..6u8 {
+                        let mid = MonId::new(m).unwrap();
+                        if (legal_switch_mask & mid.bit()) != 0 {
                             legal.push(PkAIAction::Switch {
-                                slot: 0,
+                                slot: Slot::A,
                                 to_mon: mid,
                             });
                         }
@@ -1942,7 +2498,7 @@ impl ShowdownAdapter {
             phase: Phase::Turn,
             actor: self.viewer_side,
             needs_action: true,
-            active_slots: self.active_slots,
+            shape: self.shape,
             slot_requests,
             legal_switch_mask,
             legal_revive_mask: 0,
@@ -1950,6 +2506,7 @@ impl ShowdownAdapter {
             brought_mon_ids: party_order,
             legal_actions: legal,
             own_stats: own_stats_updates,
+            own_move_pp: own_move_pp_updates,
         }
     }
 }
@@ -1957,15 +2514,15 @@ impl ShowdownAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::validate_viewer_isolation;
 
     #[test]
-    fn showdown_adapter_handles_upkeep_spikes_megaz_crit_and_shellbell() {
+    fn showdown_adapter_handles_upkeep_spikes_megaz_crit_shellbell_and_canonical_weather() {
         let mut adapter = ShowdownAdapter::new(
-            0,
+            Side::P1,
             "gen9championsbssregmd",
             false,
-            3,
-            1,
+            FormatShape::SINGLES_63,
             RulesetSpec::default(),
         )
         .unwrap();
@@ -1983,6 +2540,7 @@ mod tests {
             "|-mega|p1a: Lucario|Lucario|Lucarionite Z",
             "|-sidestart|p2: Bob|Spikes",
             "|-sidestart|p2: Bob|Spikes",
+            "|-weather|SunnyDay|[from] ability: Drought|[of] p1a: Lucario",
             "|-weather|SunnyDay|[upkeep]",
             "|-crit|p2a: Blastoise",
             "|-supereffective|p2a: Blastoise|2",
@@ -1995,43 +2553,138 @@ mod tests {
         .collect();
 
         let evs = adapter.parse_protocol(&logs, None).unwrap();
-        // Weather [upkeep] must be skipped!
-        assert!(!evs.iter().any(|e| matches!(e, PkAIEvent::Weather { .. })));
-        // Mega-Z species resolved cleanly from preceding detailschange!
+        assert!(validate_viewer_isolation(&evs, Viewer::P1).is_empty());
+        // Canonical Weather::Sun emitted once ([upkeep] skipped)!
+        let weather_evs: Vec<_> = evs
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    PkAIEvent::Weather {
+                        weather: Weather::Sun,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(weather_evs.len(), 1);
         assert!(evs.iter().any(|e| matches!(
             e,
             PkAIEvent::Mega { new_species, item, .. }
             if new_species == "lucariomegaz" && item == "lucarionitez"
         )));
-        // Second Spikes layer counted as 2!
         assert!(evs.iter().any(|e| matches!(
             e,
-            PkAIEvent::SideCondition { side: 1, condition, layers: 2 } if condition == "spikes"
+            PkAIEvent::SideCondition { side, condition, layers: 2, .. }
+            if *side == Side::P2 && condition == "spikes"
         )));
-        // Crit + 4x supereffective + Champions `50/100g` parsed cleanly!
         assert!(evs.iter().any(|e| matches!(
             e,
-            PkAIEvent::Damage {
-                side: 1,
-                hp_num: 50,
-                hp_den: 100,
-                crit: true,
-                effectiveness: 2,
-                ..
+            PkAIEvent::Damage { side, hp_num: 50, hp_den: 100, crit: true, effectiveness: 2, .. }
+            if *side == Side::P2
+        )));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::RevealItem { side, item, state: ItemState::Held, .. }
+            if *side == Side::P2 && item == "shellbell"
+        )));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::EndBattle { winner: Some(w), reason: EndReason::Ko, .. } if *w == Side::P1
+        )));
+    }
+
+    #[test]
+    fn resolves_prefix_similar_species_ots_showteam_revive_and_doubles_slot_b_wish() {
+        let mut adapter = ShowdownAdapter::new(
+            Side::P1,
+            "gen9vgc2026regh",
+            true,
+            FormatShape::DOUBLES_64,
+            RulesetSpec::sv_mainline(3),
+        )
+        .unwrap();
+
+        let logs: Vec<String> = [
+            "|poke|p1|Porygon, L50",
+            "|poke|p1|Porygon2, L50",
+            "|poke|p1|Zoroark, L50, M",
+            "|poke|p1|Zoroark-Hisui, L50, F",
+            "|poke|p2|Flutter Mane, L50",
+            "|poke|p2|Incineroar, L50, M",
+            "|showteam|p2|Flutter Mane||Booster Energy|Protosynthesis|Moonblast,ShadowBall,DazzlingGleam,Protect||||||50|,,,,,Fairy]Incineroar||Safety Goggles|Intimidate|FakeOut,FlareBlitz,PartingShot,KnockOff|||M|||50|,,,,,Ghost",
+            "|teampreview|4",
+            "|switch|p1a: Porygon2|Porygon2, L50|192/192",
+            "|switch|p1b: Zoroark-Hisui|Zoroark-Hisui, L50, F|131/131",
+            "|switch|p2a: Flutter Mane|Flutter Mane, L50|100/100",
+            "|switch|p2b: Incineroar|Incineroar, L50, M|100/100",
+            "|turn|1",
+            "|-start|p2a: Flutter Mane|protosynthesis|protosynthesisspe",
+            "|-start|p1a: Porygon2|typeadd|Ghost",
+            "|move|p1b: Zoroark-Hisui|Wish|p1b: Zoroark-Hisui",
+            "|upkeep",
+            "|turn|2",
+            "|upkeep",
+            "|-heal|p1: Porygon|96/192|[from] move: Revival Blessing",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        let evs = adapter.parse_protocol(&logs, None).unwrap();
+        assert!(validate_viewer_isolation(&evs, Viewer::P1).is_empty());
+
+        // Porygon2 MUST bind to mon_id=1 (NOT Porygon mon_id=0!), Zoroark-Hisui -> mon_id=3 (NOT 2!)
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::Switch { side, slot, mon_id, species, .. }
+            if *side == Side::P1 && *slot == Slot::A && mon_id.as_u8() == 1 && species == "porygon2"
+        )));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::Switch { side, slot, mon_id, species, .. }
+            if *side == Side::P1 && *slot == Slot::B && mon_id.as_u8() == 3 && species == "zoroarkhisui"
+        )));
+
+        // OTS |showteam| populated opp Flutter Mane ability/item/moves/tera_type while keeping EVs/stats None!
+        assert!(evs.iter().any(|e| match e {
+            PkAIEvent::TeamPreview { teams } => {
+                let fm = &teams[1][0];
+                fm.ability.as_deref() == Some("protosynthesis")
+                    && fm.item.as_deref() == Some("boosterenergy")
+                    && fm.tera_type == Some(PokeType::Fairy)
+                    && fm.moves.as_ref().is_some_and(|m| m.len() == 4)
+                    && fm.evs.is_none()
+                    && fm.stats.is_none()
             }
-        )));
-        // Shell Bell attributed to healer (side 1), NOT `[of]` victim (side 0)!
+            _ => false,
+        }));
+
+        // Protosynthesis detail preserved!
         assert!(evs.iter().any(|e| matches!(
             e,
-            PkAIEvent::RevealItem { side: 1, item, state: ItemState::Held, .. } if item == "shellbell"
+            PkAIEvent::Volatile { volatile, detail: Some(d), .. }
+            if volatile == "protosynthesis" && d == "protosynthesisspe"
         )));
-        // Custom player name `Alice` matched to winner = Some(0)!
+
+        // typeadd emits TypeChange { added: true }!
         assert!(evs.iter().any(|e| matches!(
             e,
-            PkAIEvent::EndBattle {
-                winner: Some(0),
-                ..
-            }
+            PkAIEvent::TypeChange { types, added: true, .. }
+            if types == &[PokeType::Ghost]
+        )));
+
+        // Doubles Slot B Wish expires on Slot::B (NOT Slot::A)!
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::SlotCondition { side, slot, condition, active: false, .. }
+            if *side == Side::P1 && *slot == Slot::B && condition == "wish"
+        )));
+
+        // Revival Blessing emits PkAIEvent::Revive!
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::Revive { side, hp_num: 96, hp_den: 192, .. } if *side == Side::P1
         )));
     }
 }

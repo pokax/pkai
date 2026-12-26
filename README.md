@@ -1,50 +1,53 @@
 # pkai
 
+[![Crates.io](https://img.shields.io/crates/v/pkai.svg)](https://crates.io/crates/pkai)
+[![Docs.rs](https://docs.rs/pkai/badge.svg)](https://docs.rs/pkai)
 [![CI](https://github.com/pokax/pkai/actions/workflows/ci.yml/badge.svg)](https://github.com/pokax/pkai/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**PkAI v2.0** is a strongly-typed, viewer-isolated Pokémon battle protocol implemented in pure Rust — with zero simulator, Dex, or Python dependencies.
+**PkAI v3.0** is a strongly-typed, viewer-isolated, multi-mode Pokémon battle protocol implemented in pure Rust — with zero simulator, Dex, or Python dependencies.
 
-It serves as the canonical wire format and replay archive layer for [`pokax`](https://github.com/pokax/pokax) (a Pokémon Champions RL simulator and live Pokémon Showdown bridge), modeled after [`Equim-chan/Mortal`](https://github.com/Equim-chan/Mortal)'s `libriichi/src/mjai`.
+It serves as the canonical wire format, replay archive layer, and Pokémon Showdown translator for [`pokax`](https://github.com/pokax/pokax), modeled after [`Equim-chan/Mortal`](https://github.com/Equim-chan/Mortal)'s `libriichi/src/mjai`.
 
 ---
 
 ## Why Not Consume Pokémon Showdown's Protocol Directly?
 
-Pokémon Showdown's pipe-delimited protocol (`|move|`, `|-damage|`, `|request|`) is built for human browser clients and has four structural mismatches for reinforcement learning and offline Behavioral Cloning:
+Pokémon Showdown's pipe-delimited protocol (`|move|`, `|-damage|`, `|request|`) is built for browser clients and has four structural mismatches for reinforcement learning and offline Behavioral Cloning:
 
-| Problem in Showdown Wire Logs | How `PkAI v2.0` Solves It |
+| Problem in Showdown Wire Logs | How `PkAI v3.0` Solves It |
 |---|---|
-| **Party slot indices mutate on every switch** (`side.pokemon[0]` swaps with the switched-in slot), breaking entity identity across turns. | Every Pokémon keeps an immutable `mon_id ∈ 0..=5` assigned at Team Preview; `ShowdownAdapter` tracks live `own_party_order` and translates actions back to Showdown `switch <pos>` indices. |
-| **Cancelled moves vanish from public logs** (a slower Pokémon knocked out, flinched, asleep, or paralyzed never emits `\|move\|`), making offline BC labels lossy. | Emits private `choice { actor, action }` records strictly to `viewer == actor` and `viewer == omniscient`, pairing every actionable `request` 1:1 with ground-truth intent. |
-| **Hidden information is scattered across pipe tags and private JSON** (`\|request\|`, `[from] item:`, `50/100g` color tags, `Illusion` disguises). | Enforces an explicit `viewer` (`p1 \| p2 \| spectator \| omniscient`), ruleset-aware HP masking (`Champions` floor vs `Gen9Mainline` ceil), Illusion `replace`, and a Rust auditor (`validate_viewer_isolation`) that rejects CTS leaks. |
-| **Untyped strings with format-dependent quirks** (`\|-weather\|[upkeep]`, `\|-ability\|...\|boost`, `Shell Bell` `[of]` inversion, `Mega-Z` `detailschange` order). | Normalized into a deserialization-time bound-checked Rust enum (`PkAIEvent` / `PkAIAction`) with an embedded `RulesetSpec` header on line 1. |
+| **Party slot indices mutate on every switch** (`side.pokemon[0]` swaps with the switched-in slot), breaking entity identity across turns. | Every Pokémon keeps an immutable `MonId(0..=5)` assigned at Team Preview; `ShowdownAdapter` tracks `own_party_order` and translates actions back to Showdown `switch <pos>` indices without species-prefix collisions (`Porygon` vs `Porygon2`). |
+| **Cancelled moves vanish from public logs** (a slower Pokémon knocked out, flinched, asleep, or paralyzed never emits `\|move\|`), making offline BC labels lossy. | Emits private `choice { actor, action }` records strictly to `viewer == actor` and `Viewer::Omniscient`, pairing every actionable `request` 1:1 with ground-truth intent. |
+| **Hidden information is scattered across pipe tags and private JSON** (`\|request\|`, `\|showteam\|`, `[from] item:`, `50/100g`, Illusion disguises). | Enforces an explicit `Viewer` (`p1 \| p2 \| spectator \| omniscient`), complete viewer projection (`filter_event_for_viewer` covering `Request`, `Choice`, CTS/OTS `TeamPreview`, Illusion `disguised_as`, HP rounding, and hidden durations), and a full auditor (`validate_viewer_isolation`). |
+| **Untyped strings cause dialect splits** (`SunnyDay` vs `sun`, `"Fairy"` vs `"fairy"`, raw `\|-start\|` args dropped). | Closed-domain enums (`GameType`, `Gender`, `MajorStatus`, `Weather`, `Terrain`, `StatStage`, `PokeType`, `EndReason`) and bounded newtypes (`Side`, `Slot`, `MonId`, `MoveSlot`, `BoostStage`) reject invalid values both at Rust construction time and at `serde` parse time. |
 
 ---
 
 ## Scope & Guarantees
 
-- **Pure protocol crate**: Depends only on `serde`, `serde_json`, `zstd`, and `flate2`. No game simulator, species/move dex, tracker state machine, or PyO3 bindings.
-- **Multi-mode & multi-ruleset**:
-  - Singles (`6-choose-3`, `6-choose-6`) and Doubles (`6-choose-4` VGC, `6-choose-6` DOU) with per-slot `SlotRequest` and `PkAIAction::Joint` validation (forbids double-Mega, double-Tera, or duplicate bench switch targets in the same turn).
-  - Self-describing `RulesetSpec`: `ChampionsSp` vs `MainlineEvIv`, `Champions` vs `Gen9Mainline` status/HP rules, `MegaOnly` / `TeraOnly` / `MegaAndTera` / `None`, `ChampionsCap20` vs `Standard` PP.
-  - First-class events for `Mega` (including Champions Mega-Z stones), `Terastallize`, `Replace` (Illusion), `SwapPositions` (Ally Switch), `FormeChange`, `TypeChange`, `AbilityChange`, `MoveSetChange` (Transform/Imposter), `SetBoosts`, `SlotCondition` (Wish/Healing Wish/Future Sight), `PpChange`, and `Revive` (Revival Blessing).
-- **Parse-time bound validation**: Out-of-range `side ∉ 0..=1`, `slot ∉ 0..=1`, `mon_id ∉ 0..=5`, `move_slot ∉ 0..=3`, and `boost ∉ -6..=6` fail `serde` deserialization immediately.
-- **Compressed archive I/O**: Native streaming read/write for `.pkai.jsonl`, `.pkai.jsonl.zst`, and `.pkai.jsonl.gz`.
+- **Pure protocol crate**: Depends only on `serde`, `serde_json`, `zstd`, and `flate2`. Zero simulator, Dex, tracker, or Python bindings.
+- **Full-information Omniscient & Multi-Mode**:
+  - Singles (`6-choose-3`, `6-choose-6`) and Doubles (`6-choose-4` VGC, `6-choose-6` DOU) with per-slot `SlotRequest`, per-move Doubles target legality (`move_target_masks`), Commander `can_pass`, and `PkAIAction::Joint` validation.
+  - Orthogonal `RulesetSpec`: `generation`, `StatSystem`, `StatusRuleset`, `HpRounding`, `GimmickRule` (`MegaOnly`, `TeraOnly`, `DynamaxOnly`, `ZmoveOnly`, `MegaAndZmove`, `MegaAndTera`, `All`, `None`), `PpRuleset`, `PrngAlgorithm`, `has_team_preview`, `sleep_clause`, and Bo3 `series_score` / `match_id`.
+  - Symmetric `TeamPreview { teams: [Vec<PreviewMon>; 2] }` supporting full spreads (`sp`, `evs`, `ivs`, `happiness`, `gigantamax`, `dynamax_level`, `move_max_pp`) for Omniscient replay and VGC Open Team Sheets (`|showteam|`).
+  - Omniscient-only hidden metadata (`Switch.disguised_as`, `Volatile.sub_hp`, event `duration`, `SlotCondition.source_mon`) automatically stripped for non-Omniscient viewers.
+- **Zero-flatten streaming & error-checked compressed I/O**: Generic `Read`/`Write` streaming (`EventReader`), explicit `finish()` error checking on `.pkai.jsonl.zst` and `.pkai.jsonl.gz`, plus separate `EventExt` telemetry helpers.
 
 ---
 
-## Wire Format Example
+## Wire Format Example (`PkAI v3.0`)
 
 Every line in a `.pkai.jsonl` stream is a self-contained JSON object tagged by `"type"`:
 
 ```jsonl
-{"type":"start_battle","pkai_version":"2.0","format_id":"gen9championsbssregmd","game_type":"singles","active_slots":1,"team_size":6,"bring_size":3,"open_team_sheets":false,"ruleset":{"stat_system":"champions_sp","status_ruleset":"champions","gimmick":"mega_only","pp_ruleset":"champions_cap20","level_cap":50,"species_clause":true,"item_clause":true,"best_of":1,"game_index":1},"viewer":"p1","seed":null}
+{"type":"start_battle","pkai_version":"3.0","format_id":"gen9championsbssregmd","game_type":"singles","shape":{"active_slots":1,"team_size":6,"bring_size":3},"open_team_sheets":false,"ruleset":{"generation":9,"stat_system":"champions_sp","status_ruleset":"champions","hp_rounding":"champions_floor","gimmick":"mega_only","pp_ruleset":"champions_cap20","prng":"champions_sodium","level_cap":50,"has_team_preview":true,"species_clause":true,"item_clause":true,"sleep_clause":false,"best_of":1,"game_index":1,"series_score":[0,0]},"viewer":"p1"}
 {"type":"turn","turn":1}
 {"type":"choice","actor":0,"action":{"type":"move","slot":0,"move_slot":1,"gimmick":"mega","target":"none"}}
 {"type":"mega","side":0,"slot":0,"mon_id":0,"new_species":"lucariomegaz","item":"lucarionitez"}
+{"type":"weather","weather":"sun","source":"drought"}
 {"type":"move","side":0,"slot":0,"mon_id":0,"move":"vacuumwave","targets":[{"side":1,"slot":0}],"spread":false,"failed":false}
-{"type":"damage","side":1,"slot":0,"mon_id":2,"hp_num":73,"hp_den":100,"source":"move","crit":false,"effectiveness":1}
+{"type":"damage","side":1,"slot":0,"mon_id":2,"hp_num":73,"hp_den":100,"source":"move","source_ref":{"side":0,"slot":0},"crit":false,"effectiveness":1}
 {"type":"end_battle","winner":0,"turns":7,"reason":"ko"}
 ```
 
@@ -54,30 +57,26 @@ Full schema reference: [`docs/pkai_spec.md`](docs/pkai_spec.md).
 
 ## Quickstart (Rust)
 
-Add `pkai` as a Git submodule or Cargo Git dependency:
-
 ```toml
 [dependencies]
-pkai = { git = "https://github.com/pokax/pkai.git", branch = "main" }
+pkai = "3.0"
 ```
 
 ### Translate Showdown Protocol Logs, Audit Viewer Isolation, and Format Actions
 
 ```rust
 use pkai::{
-    pkai_to_showdown_choice, validate_viewer_isolation, GimmickChoice, PkAIAction, RulesetSpec,
-    ShowdownAdapter, TargetSlot, Viewer,
+    pkai_to_showdown_choice, validate_viewer_isolation, FormatShape, GimmickChoice, MonId,
+    MoveSlot, PkAIAction, RulesetSpec, ShowdownAdapter, Side, Slot, TargetSlot, Viewer,
 };
 
-fn main() -> Result<(), String> {
-    // 1. Translate Pokémon Showdown protocol chunks into typed PkAI v2.0 events
+fn main() -> pkai::Result<()> {
     let mut adapter = ShowdownAdapter::new(
-        0, // viewer_side = p1
+        Side::P1,
         "gen9championsbssregmd",
         false, // Closed Team Sheets (CTS)
-        3,     // bring_size (6-choose-3)
-        1,     // active_slots (Singles)
-        RulesetSpec::default(),
+        FormatShape::SINGLES_63,
+        RulesetSpec::champions_reg_md(),
     )?;
 
     let ps_logs: Vec<String> = [
@@ -93,19 +92,16 @@ fn main() -> Result<(), String> {
     .collect();
 
     let events = adapter.parse_protocol(&ps_logs, None)?;
-
-    // 2. Verify zero CTS hidden-information leakage for viewer P1
     assert!(validate_viewer_isolation(&events, Viewer::P1).is_empty());
 
-    // 3. Format a canonical PkAIAction back into Showdown choice syntax
     let action = PkAIAction::Move {
-        slot: 0,
-        move_slot: 1,
+        slot: Slot::A,
+        move_slot: MoveSlot::new(1)?,
         gimmick: GimmickChoice::Mega,
         target: TargetSlot::None,
     };
-    let party_order = [0u8, 2, 4];
-    assert_eq!(pkai_to_showdown_choice(&action, &party_order)?, "move 2 mega");
+    let party = [MonId::new(0)?, MonId::new(2)?, MonId::new(4)?];
+    assert_eq!(pkai_to_showdown_choice(&action, &party)?, "move 2 mega");
     Ok(())
 }
 ```
@@ -121,7 +117,7 @@ let path = Path::new("replays/match_001.pkai.jsonl.zst");
 write_events_file(path, &events)?;
 let loaded = read_events_file(path)?;
 assert_eq!(loaded, events);
-# Ok::<(), String>(())
+# Ok::<(), pkai::PkAIError>(())
 ```
 
 ---
@@ -130,31 +126,33 @@ assert_eq!(loaded, events);
 
 | Module | Responsibility |
 |---|---|
-| [`src/ruleset.rs`](src/ruleset.rs) | `RulesetSpec`, `FormatShape`, `StatSystem`, `StatusRuleset`, `GimmickRule`, `PpRuleset` |
-| [`src/event.rs`](src/event.rs) | `PkAIEvent`, `PkAIAction`, `SlotRequest`, `ActionCandidate`, `EventExt`, `Metadata`, ruleset-aware HP masking & `validate_viewer_isolation` |
-| [`src/codec.rs`](src/codec.rs) | `singles_63` preview (`0..120`, canonical `60`) & battle (`0..16`) bijections, multi-mode `pkai_to_showdown_choice` |
-| [`src/ps_adapter.rs`](src/ps_adapter.rs) | Stateful bidirectional `ShowdownAdapter` (Singles & Doubles, Mega-Z, Tera, Illusion, Revival Blessing, PP/stat/bench sync) |
-| [`src/io.rs`](src/io.rs) | Bound-checked streaming I/O for `.pkai.jsonl`, `.pkai.jsonl.zst`, and `.pkai.jsonl.gz` |
+| [`src/error.rs`](src/error.rs) | Structured zero-dependency `PkAIError` and `Result<T>` |
+| [`src/types.rs`](src/types.rs) | Construction- and parse-checked newtypes (`Side`, `Slot`, `MonId`, `MoveSlot`, `BoostStage`) & canonical enums (`Weather`, `Terrain`, `MajorStatus`, `StatStage`, `PokeType`, `Gender`, `GameType`, `EndReason`, `target_mask`) |
+| [`src/ruleset.rs`](src/ruleset.rs) | Orthogonal `RulesetSpec`, `FormatShape`, `StatSystem`, `StatusRuleset`, `HpRounding`, `GimmickRule`, `PpRuleset`, `PrngAlgorithm` |
+| [`src/event.rs`](src/event.rs) | `PkAIEvent`, `PkAIAction`, `SlotRequest`, `ActionCandidate`, `EventExt`, `Metadata`, complete `filter_event_for_viewer`, and `validate_viewer_isolation` |
+| [`src/codec.rs`](src/codec.rs) | Modular O(1) LUT codecs (`codec::singles_63`, `codec::doubles_64`) and multi-mode `pkai_to_showdown_choice` |
+| [`src/ps_adapter.rs`](src/ps_adapter.rs) | Stateful bidirectional `ShowdownAdapter` (Singles, Doubles, Mega-Z, Tera, Dynamax, OTS `\|showteam\|`, Illusion, Revival Blessing, Transform) |
+| [`src/io.rs`](src/io.rs) | Streaming `Read`/`Write` and explicit error-checked `.pkai.jsonl(.zst\|.gz)` archive I/O |
 
-**Layering boundary**: `pkai` owns *only* the protocol, codecs, Showdown translation, and replay file I/O. Stateful battle tracking (`Tracker`), entity-centric observation encoding (`encode`), exact battle simulation (`BattleEngine`), and Rayon parallel `ReplayLoader` live downstream in [`pokax/pokax`](https://github.com/pokax/pokax).
+**Layering boundary**: `pkai` owns *only* the protocol, codecs, Showdown translation, and replay I/O. Battle tracking (`Tracker`), entity-centric observation encoding (`encode`), exact simulation (`BattleEngine`), and Rayon `ReplayLoader` live downstream in [`pokax/pokax`](https://github.com/pokax/pokax).
 
 ---
 
 ## Development
 
+Follows the shared [`pokax` organization standards](https://github.com/pokax/.github/blob/main/STANDARDS.md).
+
 ```bash
-# Optional: enable shared pokax org Git hooks (Husky + Commitlint)
+# Optional locally: enable Husky + Commitlint hooks (enforced unconditionally in CI)
 npm install
 
-# Quality gates (enforced in pre-commit, pre-push, and GitHub Actions CI)
+# Quality gates
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo test --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
-
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for commit conventions and protocol evolution rules, and [`docs/pkai_spec.md`](docs/pkai_spec.md) for the full schema specification.
 
 ## License
 

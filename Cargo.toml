@@ -1,14 +1,14 @@
 [package]
 name = "pkai"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
 rust-version = "1.75"
-description = "PkAI v2.0: Strongly-typed, viewer-isolated Pokémon AI battle protocol, quantized codecs, compressed JSONL I/O, and bidirectional Pokémon Showdown adapter"
+description = "PkAI v3.0: Strongly-typed, viewer-isolated, multi-mode Pokémon AI battle protocol, O(1) action codecs, streaming compressed JSONL I/O, and Pokémon Showdown adapter"
 license = "MIT"
 readme = "README.md"
 homepage = "https://github.com/pokax/pkai"
 repository = "https://github.com/pokax/pkai"
-documentation = "https://github.com/pokax/pkai/blob/main/docs/pkai_spec.md"
+documentation = "https://docs.rs/pkai"
 keywords = ["pokemon", "ai", "protocol", "reinforcement-learning", "showdown"]
 categories = ["games", "encoding"]
 exclude = [

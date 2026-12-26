@@ -1,150 +1,82 @@
-# PkAI v2.0 Protocol Specification (Multi-Mode & Multi-Ruleset)
+# PkAI v3.0 Protocol Specification (Multi-Mode & Full-Information)
 
-`PkAI` (Pokémon AI Protocol) is a canonical, strongly typed, viewer-isolated event and action protocol implemented in the standalone pure-Rust [`pkai`](../README.md) crate (`pokax/pkai`), modeled after **Equim-chan/Mortal (`libriichi/src/mjai`)**, **Pokémon Showdown**, **OpenSpiel**, and **AlphaStar**.
+`PkAI` (Pokémon AI Protocol) is a canonical, strongly-typed, viewer-isolated event and action protocol implemented in the standalone pure-Rust [`pkai`](https://crates.io/crates/pkai) crate (`pokax/pkai`), modeled after **Equim-chan/Mortal (`libriichi/src/mjai`)**, **Pokémon Showdown**, **OpenSpiel**, and **AlphaStar**.
 
-`PkAI v2.0` is explicitly designed to express complete, lossless battles across **all competitive formats and rulesets** without breaking changes:
+`PkAI v3.0` supports lossless partial-information (`P1`, `P2`, `Spectator`) and full-information (`Omniscient`) streams across:
 - **6-choose-3 Singles** (Pokémon Champions Ranked Reg M-D, SV Battle Stadium Singles)
-- **6-choose-4 Doubles** (Pokémon Champions VGC Reg M-D Bo1/Bo3, SV VGC)
-- **6-choose-6 Singles / Doubles** (Smogon OU / DOU)
-- **Closed Team Sheets (CTS) & Open Team Sheets (OTS)**
-- **Multi-generation gimmicks** (Champions Mega Evolution, SV Terastallization, mixed/none)
+- **6-choose-4 Doubles** (Pokémon Champions VGC Reg M-D, SV VGC Bo1/Bo3)
+- **6-choose-6 Singles / Doubles** (Smogon OU / DOU, Random Battles without Team Preview)
+- **Closed Team Sheets (CTS) & Open Team Sheets (OTS)** (`|showteam|`)
+- **Multi-generation gimmicks** (Mega / Mega-Z, Terastallization, Dynamax / Gigantamax, Z-Moves, Dual-Gimmick, None)
 
 ---
 
 ## 1. Core Design Guarantees
 
-1. **Self-Describing Ruleset Header**: `start_battle` embeds a full `ruleset` object (`stat_system`, `status_ruleset`, `gimmick`, `pp_ruleset`, `level_cap`, `species_clause`, `item_clause`, `best_of`, `game_index`), so any `.pkai.jsonl(.zst|.gz)` replay or live client knows the exact rules from line 1.
-2. **Deserialization-Time Bound Validation (Mortal Pattern)**: Rust `serde` strictly rejects out-of-range `side ∉ 0..=1`, `slot ∉ 0..=1`, `mon_id ∉ 0..=5`, `move_slot ∉ 0..=3`, `boost delta ∉ -6..=6`, and invalid `gimmick`/`target` tokens at parse time.
-3. **Zero Hidden-Information Leakage by Construction**:
-   - Every stream has an explicit `viewer` (`"p1" | "p2" | "spectator" | "omniscient"`).
-   - Under CTS, opponent `ability`/`item`/`nature`/`sp`/`evs`/`ivs`/`stats`/`moves`/`tera_type` are `null`, opponent HP is quantized to `0..100 / 100`, RNG `seed` is `null`, and `choice` events of opponent are NEVER emitted.
-   - Under `Illusion` (Zoroark / Zoroark-Hisui), `switch` carries the disguised apparent `mon_id`/`species`; only when Illusion breaks does `replace` reveal `true_mon_id`.
-4. **100% Self-Contained Offline RL / BC Replays (`choice` Event)**:
-   - Unlike MJAI (where every chosen action immediately becomes public), Pokémon is simultaneous-move: a slower Pokémon's chosen move can be cancelled by faint, flinch, sleep, freeze, or paralysis before `move` ever fires.
-   - `PkAI v2.0` emits `choice { actor, action }` **strictly to `viewer == actor` and `viewer == omniscient`**, giving `ReplayLoader` exact ground-truth `(obs, action, mask)` pairs at EVERY decision point (including Team Preview and cancelled turns) with zero opponent leakage.
-5. **Native Multi-Slot Doubles Representation**:
-   - `request` carries per-slot `slot_requests: [SlotRequest]` (`slot`, `mon_id`, `force_switch`, `can_mega`, `can_tera`, `trapped`, `legal_move_mask`, `can_struggle`, `can_revive`) plus `legal_switch_mask`, `legal_revive_mask`, and optional private `own_stats` updates, cleanly representing asymmetric slot trapping, single-slot force switches, Revival Blessing, and joint constraints (no double-Mega, no switching both slots to the same bench mon).
-   - `move` carries `targets: [{side, slot}]` and `spread: bool`; per-target outcomes (`damage`, `heal`, `miss`, `immune`, `activate`) are atomic events targeting a specific `(side, slot, mon_id)`.
-   - Doubles positional/state mechanics are first-class: `swap_positions` (`Ally Switch`), `slot_condition` (`Wish` / `Future Sight` / `Healing Wish`), `forme_change`, `type_change`, `ability_change`, `move_set_change` (`Transform` / `Imposter` / `Mimic` / `Sketch`), `set_boosts` (`Haze` / `Clear Smog` / `Belly Drum` / `Topsy-Turvy` / `Psych Up` / `White Herb`), `replace` (`Illusion`), `revive` (`Revival Blessing`), `pp_change`.
+1. **Construction-Time & Parse-Time Type Safety**:
+   - Bounded newtypes (`Side(0..=1)`, `Slot(0..=1)`, `MonId(0..=5)`, `MoveSlot(0..=3)`, `BoostStage(-6..=6)`) serialize as plain JSON integers while preventing invalid states both in Rust memory and during JSON deserialization.
+   - Closed domains (`GameType`, `Gender`, `MajorStatus`, `Weather`, `Terrain`, `StatStage`, `PokeType`, `EndReason`) use canonical `snake_case` enums (e.g. `Weather::Sun` is always `"sun"`, eliminating `"sun"` vs `"sunnyday"` dialect splits).
+2. **Orthogonal Self-Describing Ruleset Header**:
+   - `start_battle` embeds `shape: FormatShape` (`active_slots`, `team_size`, `bring_size`) and `ruleset: RulesetSpec` (`generation`, `stat_system`, `status_ruleset`, `hp_rounding`, `gimmick`, `pp_ruleset`, `prng`, `level_cap`, `has_team_preview`, `species_clause`, `item_clause`, `sleep_clause`, `best_of`, `game_index`, `series_score`, `match_id`).
+3. **Complete Viewer Projection & CTS/OTS Auditing**:
+   - `team_preview` uses canonical absolute `teams: [Vec<PreviewMon>; 2]` (`teams[0]` = P1, `teams[1]` = P2), eliminating relative-side ambiguity for `Spectator` and `Omniscient`.
+   - `filter_event_for_viewer` projects ANY `PkAIEvent` into `Option<PkAIEvent>`, dropping opponent `choice`/`request`, stripping `seed`, redacting `PreviewMon` per CTS vs OTS rules, rewriting Illusion `disguised_as` on `switch`, quantizing opponent HP per `HpRounding`, and stripping Omniscient-only `duration`/`sub_hp`/`source_mon`.
+   - `validate_viewer_isolation` audits every one of these invariants across `P1`, `P2`, and `Spectator`.
+4. **Full-Information `Omniscient` Support**:
+   - `PreviewMon` captures full spreads (`sp`, `evs`, `ivs`, `happiness`, `gigantamax`, `dynamax_level`, `stats`, `moves`, `move_max_pp`).
+   - Hidden battle states (`Switch.disguised_as`, `Status`/`Weather`/`Terrain`/`FieldEffect`/`SideCondition`/`SlotCondition`/`Volatile` `duration`, `Volatile.sub_hp`, `Volatile.detail` for `Disable`/`Encore`/`Protosynthesis`/`Commander`, `Request.own_stats` and `Request.own_move_pp`) are preserved in `Omniscient` streams and stripped automatically for partial viewers.
+5. **Exact Multi-Slot Doubles Action Legality**:
+   - `SlotRequest` carries per-move 4-bit target masks (`move_target_masks: [u8; 4]`), multi-gimmick flags (`can_mega`, `can_tera`, `can_dynamax`, `can_zmove`, `zmove_mask`), `can_pass` (late-game empty slot / `Commander`), `force_switch`, and `can_revive`.
+   - `ActionCandidate::validate_action` validates per-move target legality, ruleset gimmick legality, joint single-use gimmick caps, non-duplicate switch/revive targets, and short-team preview bounds.
 
 ---
 
-## 2. Event Schema (`PkAI v2.0`)
+## 2. Canonical Event Schema (`PkAI v3.0`)
 
-### 2.1 Match Header & Team Preview
-
-#### `start_battle`
-```json
-{
-  "type": "start_battle",
-  "pkai_version": "2.0",
-  "format_id": "gen9championsbssregmd",
-  "game_type": "singles",
-  "active_slots": 1,
-  "team_size": 6,
-  "bring_size": 3,
-  "open_team_sheets": false,
-  "ruleset": {
-    "stat_system": "champions_sp",
-    "status_ruleset": "champions",
-    "gimmick": "mega_only",
-    "pp_ruleset": "champions_cap20",
-    "level_cap": 50,
-    "species_clause": true,
-    "item_clause": true,
-    "best_of": 1,
-    "game_index": 1
-  },
-  "viewer": "p1",
-  "seed": null
-}
-```
-
-#### `team_preview`
-`PreviewMon` supports both Champions SP (`sp`) and Mainline SV (`evs`, `ivs`, `tera_type`), all hidden (`null`) on `opp_team` under CTS.
-
-### 2.2 Decision Gate & Private Action Record
-
-#### `request`
-```json
-{
-  "type": "request",
-  "turn": 1,
-  "phase": "turn",
-  "actor": 0,
-  "needs_action": true,
-  "active_slots": 2,
-  "slot_requests": [
-    {"slot": 0, "mon_id": 0, "force_switch": false, "can_mega": true, "can_tera": false, "trapped": false, "legal_move_mask": 15, "can_struggle": false},
-    {"slot": 1, "mon_id": 2, "force_switch": false, "can_mega": false, "can_tera": false, "trapped": true, "legal_move_mask": 15, "can_struggle": false}
-  ],
-  "legal_switch_mask": 40,
-  "active_mon_ids": [0, 2],
-  "brought_mon_ids": [0, 2, 3, 5],
-  "legal_actions": []
-}
-```
-> In Singles, `legal_actions` is populated explicitly; in Doubles, `slot_requests` + `legal_switch_mask` compactly specify the full joint legal action set without bloating logs.
-
-#### `choice` (Private to `actor` and `omniscient` ONLY)
-```json
-{"type": "choice", "actor": 0, "action": {"type": "move", "slot": 0, "move_slot": 1, "gimmick": "mega", "target": "none"}}
-```
-
-### 2.3 Complete Atomic Battle Events
-
-| Event `type` | Key Fields | Purpose / Multi-Mode Coverage |
+| Event `type` | Key Fields | Notes |
 |---|---|---|
+| `start_battle` | `pkai_version`, `format_id`, `game_type`, `shape`, `open_team_sheets`, `ruleset`, `viewer`, `seed?` | Line 1 header; `seed` Omniscient-only |
+| `team_preview` | `teams: [Vec<PreviewMon>; 2]` | Absolute P1/P2 indexing; CTS/OTS redacted for non-owners |
+| `request` | `turn`, `phase`, `actor`, `needs_action`, `shape`, `slot_requests`, `legal_switch_mask`, `legal_revive_mask?`, `active_mon_ids`, `brought_mon_ids`, `legal_actions`, `own_stats?`, `own_move_pp?` | Private to `actor` and `Omniscient` |
+| `choice` | `actor`, `action` | Private ground-truth action for lossless BC / Offline RL |
 | `turn` | `turn` | Turn boundary |
-| `switch` | `side`, `slot`, `mon_id`, `species`, `hp_num`, `hp_den`, `status`, `reason` | Lead / switch / pivot / drag (apparent mon under Illusion) |
-| `replace` | `side`, `slot`, `true_mon_id`, `species`, `hp_num`, `hp_den`, `status` | Illusion break (Zoroark / Zoroark-Hisui) |
-| `swap_positions` | `side`, `slot_a`, `slot_b` | Doubles `Ally Switch` |
-| `mega` | `side`, `slot`, `mon_id`, `new_species`, `item` | Mega Evolution (Champions / NatDex) |
-| `terastallize` | `side`, `slot`, `mon_id`, `tera_type` | Terastallization (SV Mainline / VGC) |
-| `forme_change` | `side`, `slot`, `mon_id`, `new_species`, `permanent` | Battle Bond, Disguise, Palafin, Transform, Aegislash |
-| `type_change` | `side`, `slot`, `mon_id`, `types` | Protean, Libero, Color Change, Soak |
-| `ability_change` | `side`, `slot`, `mon_id`, `ability`, `old_ability` | Skill Swap, Trace, Mummy, Entrainment |
+| `switch` | `side`, `slot`, `mon_id`, `disguised_as?`, `species`, `hp_num`, `hp_den`, `status?`, `reason` | Illusion dual-identity preserved in Omniscient/owner, projected for opp/spectator |
+| `replace` | `side`, `slot`, `true_mon_id`, `species`, `hp_num`, `hp_den`, `status?` | Illusion break |
+| `swap_positions` | `side`, `slot_a`, `slot_b` | Doubles `Ally Switch` (`slot_a != slot_b`) |
+| `mega` | `side`, `slot`, `mon_id`, `new_species`, `item` | Mega / Mega-Z Evolution |
+| `terastallize` | `side`, `slot`, `mon_id`, `tera_type` | Canonical `PokeType` |
+| `dynamax` | `side`, `slot`, `mon_id`, `gigantamax`, `active` | Gen 8 Dynamax / Gigantamax |
+| `forme_change` | `side`, `slot`, `mon_id`, `new_species`, `permanent` | Non-Mega forme shifts |
+| `type_change` | `side`, `slot`, `mon_id`, `types`, `added?` | `typechange` and `typeadd` (`added: true`) |
+| `ability_change` | `side`, `slot`, `mon_id`, `ability`, `old_ability?` | Skill Swap, Trace, Mummy, etc. |
 | `move_set_change` | `side`, `slot`, `mon_id`, `moves: [(move_id, pp)]` | Transform, Imposter, Mimic, Sketch |
-| `move` | `side`, `slot`, `mon_id`, `move`, `targets: [{side, slot}]`, `spread`, `failed` | Single-target, ally-target, and spread moves |
-| `miss` | `side`, `slot`, `mon_id`, `target_side`, `target_slot`, `move` | Per-target miss (essential for Doubles spread moves) |
-| `immune` | `side`, `slot`, `mon_id`, `reason` | Per-target type / ability immunity |
-| `activate` | `side`, `slot`, `mon_id`, `effect` | Protect, Substitute, Focus Sash, Sturdy, Commander, etc. |
-| `damage` / `heal` | `side`, `slot`, `mon_id`, `hp_num`, `hp_den`, `source`, (`crit`, `effectiveness`) | Exact HP for self/omniscient; `0..100/100` for opp |
-| `status` / `cure_status` | `side`, `slot`, `mon_id`, `status`, `source` | Major status transitions |
+| `move` | `side`, `slot`, `mon_id`, `move`, `targets`, `spread`, `failed` | Single, ally, and spread moves |
+| `miss` | `side`, `slot`, `mon_id`, `target_side`, `target_slot`, `move` | Atomic per-target miss |
+| `immune` | `side`, `slot`, `mon_id`, `reason`, `move?`, `attacker?` | Atomic per-target immunity |
+| `activate` | `side`, `slot`, `mon_id`, `effect` | Protect, Substitute, Focus Sash, Sturdy, Commander |
+| `damage` / `heal` | `side`, `slot`, `mon_id`, `hp_num`, `hp_den`, `source`, (`source_ref?`, `crit`, `effectiveness`) | Exact HP for self/Omniscient; quantized for opp/spectator |
+| `status` / `cure_status` | `side`, `slot`, `mon_id`, `status: MajorStatus`, `source`, (`duration?`) | Canonical status enum; `duration` Omniscient-only |
 | `cant` | `side`, `slot`, `mon_id`, `reason` | Par, Slp, Frz, Flinch, Recharge, Taunt |
-| `boost` | `side`, `slot`, `mon_id`, `stat`, `delta (-6..=6)` | Incremental stat stage delta |
-| `set_boosts` | `side`, `slot`, `mon_id`, `boosts: [i8; 7]`, `source` | Absolute stat reset/copy (`Haze`, `Clear Smog`, `Belly Drum`, `Heart Swap`) |
-| `weather` / `terrain` | `weather`/`terrain`, `source` | Field weather & terrain |
-| `field_effect` | `effect`, `active` | Trick Room, Gravity, Magic Room, Wonder Room |
-| `side_condition` | `side`, `condition`, `layers` | Hazards, Screens, Tailwind, Wide/Quick Guard |
-| `slot_condition` | `side`, `slot`, `condition`, `active` | Wish, Future Sight, Healing Wish |
-| `volatile` | `side`, `slot`, `mon_id`, `volatile`, `active` | Substitute, Taunt, Encore, Disable, Leech Seed, Flash Fire, Commanding |
-| `reveal_ability` | `side`, `slot`, `mon_id`, `ability` | Ability reveal |
-| `reveal_item` | `side`, `slot`, `mon_id`, `item`, `state` (`held \| consumed \| removed \| tricked \| restored`) | Item reveal & ownership mutation |
-| `pp_change` | `side`, `slot`, `mon_id`, `move`, `delta` | Spite, Eerie Spell, Pressure deductions |
+| `boost` / `set_boosts` | `side`, `slot`, `mon_id`, `stat: StatStage` / `boosts: [BoostStage; 7]`, `source?` | Bounded `-6..=6` stages |
+| `weather` / `terrain` | `weather: Weather` / `terrain: Terrain`, `source`, `duration?` | Canonical enums; `duration` Omniscient-only |
+| `field_effect` | `effect`, `active`, `duration?` | Trick Room, Gravity, Magic/Wonder Room |
+| `side_condition` | `side`, `condition`, `layers`, `duration?` | Hazards, Screens, Tailwind, Wide/Quick Guard |
+| `slot_condition` | `side`, `slot`, `condition`, `active`, `source_mon?`, `duration?` | Wish, Future Sight, Healing Wish, Lunar Dance |
+| `volatile` | `side`, `slot`, `mon_id`, `volatile`, `active`, `detail?`, `duration?`, `sub_hp?` | Parameterized volatiles + Omniscient `sub_hp`/`duration` |
+| `reveal_ability` / `reveal_item` | `side`, `slot`, `mon_id`, `ability` / (`item`, `state`) | CTS discovery & item ownership transitions |
+| `pp_change` | `side`, `slot`, `mon_id`, `move`, `delta` | Spite, Eerie Spell, Pressure, Leppa Berry |
 | `revive` | `side`, `mon_id`, `hp_num`, `hp_den` | Revival Blessing |
 | `faint` | `side`, `slot`, `mon_id` | Knockout |
-| `end_battle` | `winner`, `turns`, `reason` | Match termination |
+| `end_battle` | `winner?`, `turns`, `reason: EndReason` | Match termination |
 
 ---
 
-## 3. Action Schema (`PkAIAction`)
+## 3. Canonical Action Schema (`PkAIAction`)
 
-- `{"type": "team_select", "order": [2, 0, 5]}` (length `bring_size`: 3 for 63 Singles, 4 for 64 Doubles, 6 for 66 Singles)
+- `{"type": "team_select", "order": [2, 0, 5]}`
 - `{"type": "move", "slot": 0, "move_slot": 1, "gimmick": "none" | "mega" | "tera" | "dynamax" | "zmove", "target": "none" | "opp_0" | "opp_1" | "ally_0" | "ally_1"}`
 - `{"type": "switch", "slot": 0, "to_mon": 4}`
-- `{"type": "revive", "slot": 0, "to_mon": 4}` (`Revival Blessing` target selection)
+- `{"type": "revive", "slot": 0, "to_mon": 4}`
 - `{"type": "struggle", "slot": 0}`
-- `{"type": "noop"}` (pass / empty slot / inactive side)
-- `{"type": "joint", "slot_actions": [action_slot_0, action_slot_1]}` (Doubles simultaneous per-slot pair)
-
----
-
-## 4. Implementation Architecture (Single Source of Truth in Rust)
-
-Modeled after **Equim-chan/Mortal (`libriichi/src/mjai`)**, 100% of `PkAI v2.0` lives in the zero-simulator-dependency Rust crate `pkai` (`src/`):
-- `src/ruleset.rs`: Self-describing `RulesetSpec`, `FormatShape`, `StatSystem`, `StatusRuleset`, `GimmickRule`, `PpRuleset`.
-- `src/event.rs`: All typed events/actions, `SlotRequest`, `ActionCandidate` (multi-slot + fast Singles bitmasks), `EventExt`/`Metadata`, serde bound validation, ruleset-aware HP masking, and `validate_viewer_isolation` (strictly blocking opponent `choice`, secret `PreviewMon` fields, RNG seed, and exact opp HP).
-- `src/codec.rs`: Canonical `singles_63` (120/60 preview + 16 battle) and multi-mode `pkai_to_showdown_choice` (Mega, Tera, Revive, Doubles targets, Joint pairs).
-- `src/ps_adapter.rs`: Pure Rust `ShowdownAdapter` supporting both Singles (`active_slots=1`) and Doubles (`active_slots=2`, `p1a`/`p1b`/`p2a`/`p2b`).
-- `src/io.rs`: Native Rust `.pkai.jsonl`, `.pkai.jsonl.zst`, and `.pkai.jsonl.gz` streaming reader/writer.
+- `{"type": "noop"}`
+- `{"type": "joint", "slot_actions": [action_slot_0, action_slot_1]}`
