@@ -1,0 +1,15 @@
+{
+  "name": "@pokax/pkai-dev",
+  "private": true,
+  "description": "Git hooks (Husky) and Conventional Commits linting for pokax/pkai",
+  "scripts": {
+    "prepare": "husky",
+    "lint:rust": "cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings",
+    "test:rust": "cargo test --all-targets && cargo test --doc"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "^19.8.0",
+    "@commitlint/config-conventional": "^19.8.0",
+    "husky": "^9.1.7"
+  }
+}

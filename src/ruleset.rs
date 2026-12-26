@@ -48,11 +48,11 @@ pub enum StatSystem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusRuleset {
-    /// Pokémon Champions: par 1/8, slp [2,3,3], frz 1/4 & turn-3 guaranteed thaw, salt cure halved,
+    /// Pokémon Champions: par 1/8, slp `[2, 3, 3]`, frz 1/4 & turn-3 guaranteed thaw, salt cure halved,
     /// public HP percentage uses `Math.floor(100 * hp / maxhp) || 1`.
     #[default]
     Champions,
-    /// Mainline Gen 9: par 1/4, slp [2,3,4], frz 1/5 unlimited turns,
+    /// Mainline Gen 9: par 1/4, slp `[2, 3, 4]`, frz 1/5 unlimited turns,
     /// public HP percentage uses `Math.ceil(100 * hp / maxhp)` clamped to `99`.
     Gen9Mainline,
 }

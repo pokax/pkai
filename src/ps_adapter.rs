@@ -181,7 +181,11 @@ impl ShowdownAdapter {
         }
         Ok(Self {
             viewer_side,
-            viewer: if viewer_side == 0 { Viewer::P1 } else { Viewer::P2 },
+            viewer: if viewer_side == 0 {
+                Viewer::P1
+            } else {
+                Viewer::P2
+            },
             format_id: format_id.into(),
             active_slots,
             open_team_sheets,
@@ -359,7 +363,7 @@ impl ShowdownAdapter {
             let tag = parts.get(1).copied().unwrap_or("");
 
             // Flush delayed `Wish` / `Healing Wish` slot condition once we see a non-`-fail` tag
-            if tag != "-fail" && tag != "-hint" && tag != "" {
+            if tag != "-fail" && tag != "-hint" && !tag.is_empty() {
                 if let Some((ps, psl, pcond)) = pending_slot_cond.take() {
                     if pcond == "wish" {
                         self.wish_turns_rem[ps as usize] = 2;
@@ -474,10 +478,11 @@ impl ShowdownAdapter {
                     let (side, slot, norm) = parse_ident(parts[2]);
                     let (sp, _, _) = parse_details(parts[3]);
                     let mid = self.resolve_mon_id(side, &norm, &sp);
-                    let (hp_n, hp_d, st) = parts
-                        .get(4)
-                        .map(|s| parse_hp_status(s))
-                        .unwrap_or((100, 100, String::new()));
+                    let (hp_n, hp_d, st) = parts.get(4).map(|s| parse_hp_status(s)).unwrap_or((
+                        100,
+                        100,
+                        String::new(),
+                    ));
                     self.active_mon_id[side as usize][slot as usize] = Some(mid);
                     self.last_hp[side as usize][mid as usize] = (hp_n, hp_d);
                     self.last_status[side as usize][mid as usize] = st.clone();
@@ -584,7 +589,10 @@ impl ShowdownAdapter {
                     if let Some(t_str) = parts.get(4) {
                         if t_str.starts_with("p1") || t_str.starts_with("p2") {
                             let (ts, tsl, _) = parse_ident(t_str);
-                            targets.push(TargetRef { side: ts, slot: tsl });
+                            targets.push(TargetRef {
+                                side: ts,
+                                slot: tsl,
+                            });
                         }
                     }
                     for &extra in parts.iter().skip(5) {
@@ -595,7 +603,10 @@ impl ShowdownAdapter {
                                 let trimmed = item.trim();
                                 if trimmed.starts_with("p1") || trimmed.starts_with("p2") {
                                     let (ts, tsl, _) = parse_ident(trimmed);
-                                    targets.push(TargetRef { side: ts, slot: tsl });
+                                    targets.push(TargetRef {
+                                        side: ts,
+                                        slot: tsl,
+                                    });
                                 }
                             }
                         } else if extra == "[still]" {
@@ -611,12 +622,10 @@ impl ShowdownAdapter {
                         } else {
                             1u8
                         };
-                        for slot_pp in &mut self.own_move_pp[mid as usize] {
-                            if let Some((ref m, ref mut pp)) = slot_pp {
-                                if *m == mv_id {
-                                    *pp = pp.saturating_sub(dec);
-                                    break;
-                                }
+                        for (m, pp) in self.own_move_pp[mid as usize].iter_mut().flatten() {
+                            if *m == mv_id {
+                                *pp = pp.saturating_sub(dec);
+                                break;
                             }
                         }
                     }
@@ -744,12 +753,12 @@ impl ShowdownAdapter {
                                         10i8
                                     };
                                     if side == self.viewer_side {
-                                        for slot_pp in &mut self.own_move_pp[mid as usize] {
-                                            if let Some((ref m, ref mut pp)) = slot_pp {
-                                                if *m == mv_id {
-                                                    *pp = pp.saturating_add(add as u8);
-                                                    break;
-                                                }
+                                        for (m, pp) in
+                                            self.own_move_pp[mid as usize].iter_mut().flatten()
+                                        {
+                                            if *m == mv_id {
+                                                *pp = pp.saturating_add(add as u8);
+                                                break;
                                             }
                                         }
                                     }
@@ -779,12 +788,10 @@ impl ShowdownAdapter {
                             let mv_id = to_id(mv_name);
                             let ded = ded_s.trim().parse::<i8>().unwrap_or(3).abs();
                             if side == self.viewer_side {
-                                for slot_pp in &mut self.own_move_pp[mid as usize] {
-                                    if let Some((ref m, ref mut pp)) = slot_pp {
-                                        if *m == mv_id {
-                                            *pp = pp.saturating_sub(ded as u8);
-                                            break;
-                                        }
+                                for (m, pp) in self.own_move_pp[mid as usize].iter_mut().flatten() {
+                                    if *m == mv_id {
+                                        *pp = pp.saturating_sub(ded as u8);
+                                        break;
                                     }
                                 }
                             }
@@ -888,8 +895,8 @@ impl ShowdownAdapter {
                     let (hp_n, hp_d, _) = parse_hp_status(parts[3]);
                     let (prev_n, prev_d) = self.last_hp[side as usize][mid as usize];
                     self.last_hp[side as usize][mid as usize] = (hp_n, hp_d);
-                    let lowered = (hp_n as u32 * prev_d.max(1) as u32)
-                        < (prev_n as u32 * hp_d.max(1) as u32);
+                    let lowered =
+                        (hp_n as u32 * prev_d.max(1) as u32) < (prev_n as u32 * hp_d.max(1) as u32);
                     if lowered {
                         out.push(PkAIEvent::Damage {
                             side,
@@ -1136,7 +1143,11 @@ impl ShowdownAdapter {
                     }
                 }
                 "-sidestart" | "-sideend" if parts.len() >= 4 => {
-                    let side = if parts[2].trim().starts_with("p1") { 0 } else { 1 };
+                    let side = if parts[2].trim().starts_with("p1") {
+                        0
+                    } else {
+                        1
+                    };
                     let cond = to_id(&parts[3].replace("move: ", ""));
                     let layers = if tag == "-sidestart" {
                         match cond.as_str() {
@@ -1300,11 +1311,7 @@ impl ShowdownAdapter {
                     let (side, slot, _) = parse_ident(parts[2]);
                     let mid = self.active_mon_id[side as usize][slot as usize].unwrap_or(0);
                     self.maybe_emit_from_source(&parts, side, slot, mid, true, &mut out);
-                    let vol = to_id(
-                        &parts[3]
-                            .replace("move: ", "")
-                            .replace("ability: ", ""),
-                    );
+                    let vol = to_id(&parts[3].replace("move: ", "").replace("ability: ", ""));
                     if tag == "-end" && parts.iter().skip(4).any(|&p| p == "[partiallytrapped]") {
                         out.push(PkAIEvent::Volatile {
                             side,
@@ -1527,7 +1534,11 @@ impl ShowdownAdapter {
         });
     }
 
-    fn translate_request(&mut self, req: &serde_json::Value, out: &mut Vec<PkAIEvent>) -> PkAIEvent {
+    fn translate_request(
+        &mut self,
+        req: &serde_json::Value,
+        out: &mut Vec<PkAIEvent>,
+    ) -> PkAIEvent {
         let side_mons = req
             .get("side")
             .and_then(|s| s.get("pokemon"))
@@ -1608,8 +1619,14 @@ impl ShowdownAdapter {
 
         // Reconcile exact own active PP against Showdown's authoritative `req.active[slot].moves`
         if let Some(active_arr) = req.get("active").and_then(|a| a.as_array()) {
-            for (slot_i, info) in active_arr.iter().take(self.active_slots as usize).enumerate() {
-                let Some(&mid) = active_mon_ids.get(slot_i) else { continue };
+            for (slot_i, info) in active_arr
+                .iter()
+                .take(self.active_slots as usize)
+                .enumerate()
+            {
+                let Some(&mid) = active_mon_ids.get(slot_i) else {
+                    continue;
+                };
                 if mid >= 6 {
                     continue;
                 }
@@ -1623,11 +1640,18 @@ impl ShowdownAdapter {
                         continue;
                     }
                     for (ms, m) in moves.iter().take(4).enumerate() {
-                        let mv_id = m.get("id").and_then(|v| v.as_str()).map(to_id).unwrap_or_default();
-                        let Some(req_pp) = m.get("pp").and_then(|v| v.as_u64()).map(|x| x as u8) else {
+                        let mv_id = m
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(to_id)
+                            .unwrap_or_default();
+                        let Some(req_pp) = m.get("pp").and_then(|v| v.as_u64()).map(|x| x as u8)
+                        else {
                             continue;
                         };
-                        let Some(req_maxpp) = m.get("maxpp").and_then(|v| v.as_u64()).map(|x| x as u8) else {
+                        let Some(req_maxpp) =
+                            m.get("maxpp").and_then(|v| v.as_u64()).map(|x| x as u8)
+                        else {
                             continue;
                         };
                         if mv_id.is_empty() {
@@ -1825,12 +1849,16 @@ impl ShowdownAdapter {
                         .and_then(|&mid| {
                             side_mons.and_then(|sm| {
                                 sm.iter().find_map(|p| {
-                                    let (_, _, norm) = parse_ident(p["ident"].as_str().unwrap_or(""));
-                                    if self.ident_to_mon.get(&(self.viewer_side, norm)) == Some(&mid)
+                                    let (_, _, norm) =
+                                        parse_ident(p["ident"].as_str().unwrap_or(""));
+                                    if self.ident_to_mon.get(&(self.viewer_side, norm))
+                                        == Some(&mid)
                                     {
                                         p.get("moves").and_then(|v| v.as_array()).and_then(|arr| {
-                                            arr.iter()
-                                                .position(|m| m.as_str().map(to_id).as_deref() == Some(locked_id.as_str()))
+                                            arr.iter().position(|m| {
+                                                m.as_str().map(to_id).as_deref()
+                                                    == Some(locked_id.as_str())
+                                            })
                                         })
                                     } else {
                                         None
@@ -1844,11 +1872,7 @@ impl ShowdownAdapter {
                     }
                 } else {
                     for (ms, m) in moves.iter().take(4).enumerate() {
-                        if !m
-                            .get("disabled")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)
-                        {
+                        if !m.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false) {
                             legal_move_mask |= 1u8 << ms;
                         }
                     }
@@ -1987,7 +2011,14 @@ mod tests {
         // Crit + 4x supereffective + Champions `50/100g` parsed cleanly!
         assert!(evs.iter().any(|e| matches!(
             e,
-            PkAIEvent::Damage { side: 1, hp_num: 50, hp_den: 100, crit: true, effectiveness: 2, .. }
+            PkAIEvent::Damage {
+                side: 1,
+                hp_num: 50,
+                hp_den: 100,
+                crit: true,
+                effectiveness: 2,
+                ..
+            }
         )));
         // Shell Bell attributed to healer (side 1), NOT `[of]` victim (side 0)!
         assert!(evs.iter().any(|e| matches!(
@@ -1997,7 +2028,10 @@ mod tests {
         // Custom player name `Alice` matched to winner = Some(0)!
         assert!(evs.iter().any(|e| matches!(
             e,
-            PkAIEvent::EndBattle { winner: Some(0), .. }
+            PkAIEvent::EndBattle {
+                winner: Some(0),
+                ..
+            }
         )));
     }
 }

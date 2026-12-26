@@ -3,8 +3,8 @@
 //! deserialization-time bound validation, multi-slot Doubles support, multi-gimmick
 //! support (Mega + Tera), Illusion CTS safety, and private `Choice` records for offline RL.
 
-use std::fmt;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
 
 use crate::ruleset::{RulesetSpec, StatusRuleset};
 
@@ -75,7 +75,9 @@ fn de_opt_mon_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error
     match Option::<u8>::deserialize(d)? {
         None => Ok(None),
         Some(v) if v <= 5 => Ok(Some(v)),
-        Some(v) => Err(de::Error::custom(format!("out-of-range mon_id {v}, expected 0..=5"))),
+        Some(v) => Err(de::Error::custom(format!(
+            "out-of-range mon_id {v}, expected 0..=5"
+        ))),
     }
 }
 
@@ -91,7 +93,9 @@ fn de_boost_array<'de, D: Deserializer<'de>>(d: D) -> Result<[i8; 7], D::Error> 
     let arr = <[i8; 7]>::deserialize(d)?;
     for &b in &arr {
         if !(-6..=6).contains(&b) {
-            return Err(de::Error::custom(format!("out-of-range boost {b}, expected -6..=6")));
+            return Err(de::Error::custom(format!(
+                "out-of-range boost {b}, expected -6..=6"
+            )));
         }
     }
     Ok(arr)
@@ -101,7 +105,9 @@ fn de_opt_side<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> 
     match Option::<u8>::deserialize(d)? {
         None => Ok(None),
         Some(v) if v <= 1 => Ok(Some(v)),
-        Some(v) => Err(de::Error::custom(format!("out-of-range winner side {v}, expected 0..=1"))),
+        Some(v) => Err(de::Error::custom(format!(
+            "out-of-range winner side {v}, expected 0..=1"
+        ))),
     }
 }
 
@@ -109,7 +115,9 @@ fn de_mon_id_vec<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
     let vec = Vec::<u8>::deserialize(d)?;
     for &m in &vec {
         if m > 5 {
-            return Err(de::Error::custom(format!("out-of-range mon_id {m}, expected 0..=5")));
+            return Err(de::Error::custom(format!(
+                "out-of-range mon_id {m}, expected 0..=5"
+            )));
         }
     }
     Ok(vec)
@@ -152,7 +160,9 @@ impl Viewer {
             "p2" => Ok(Self::P2),
             "spectator" => Ok(Self::Spectator),
             "omniscient" => Ok(Self::Omniscient),
-            _ => Err(format!("invalid viewer '{s}', expected p1|p2|spectator|omniscient")),
+            _ => Err(format!(
+                "invalid viewer '{s}', expected p1|p2|spectator|omniscient"
+            )),
         }
     }
 }
@@ -914,7 +924,9 @@ impl ActionCandidate {
         if !self.needs_action {
             return match action {
                 PkAIAction::Noop => Ok(()),
-                other => Err(format!("side does not need action, expected Noop, got {other:?}")),
+                other => Err(format!(
+                    "side does not need action, expected Noop, got {other:?}"
+                )),
             };
         }
         match self.phase {
@@ -939,18 +951,24 @@ impl ActionCandidate {
                         let idx = crate::codec::order_to_preview_index(order)
                             .ok_or_else(|| format!("invalid team_select order {order:?}"))?;
                         if !self.is_legal_preview(idx) {
-                            return Err(format!("team_select order {order:?} (idx={idx}) is illegal"));
+                            return Err(format!(
+                                "team_select order {order:?} (idx={idx}) is illegal"
+                            ));
                         }
                     }
                     Ok(())
                 }
-                other => Err(format!("expected team_select in TeamPreview, got {other:?}")),
+                other => Err(format!(
+                    "expected team_select in TeamPreview, got {other:?}"
+                )),
             },
             Phase::Turn | Phase::ForceSwitch => {
                 if self.active_slots <= 1 {
                     if let PkAIAction::Revive { slot: 0, to_mon } = action {
                         let can_rev = self.slot_requests.first().is_some_and(|s| s.can_revive);
-                        if can_rev && *to_mon < 6 && (self.legal_revive_mask & (1u8 << *to_mon)) != 0
+                        if can_rev
+                            && *to_mon < 6
+                            && (self.legal_revive_mask & (1u8 << *to_mon)) != 0
                         {
                             return Ok(());
                         }
@@ -1015,7 +1033,10 @@ impl ActionCandidate {
                     move_slot, gimmick, ..
                 } => {
                     if self.phase != Phase::Turn || sr.mon_id.is_none() {
-                        return Err(format!("slot {slot_i} cannot use Move in phase {:?}", self.phase));
+                        return Err(format!(
+                            "slot {slot_i} cannot use Move in phase {:?}",
+                            self.phase
+                        ));
                     }
                     if (sr.legal_move_mask & (1u8 << move_slot)) == 0 {
                         return Err(format!("slot {slot_i} move_slot {move_slot} is illegal"));
@@ -1026,7 +1047,9 @@ impl ActionCandidate {
                                 return Err(format!("slot {slot_i} cannot Mega Evolve"));
                             }
                             if used_mega {
-                                return Err("cannot Mega Evolve two slots in the same turn".to_string());
+                                return Err(
+                                    "cannot Mega Evolve two slots in the same turn".to_string()
+                                );
                             }
                             used_mega = true;
                         }
@@ -1035,7 +1058,9 @@ impl ActionCandidate {
                                 return Err(format!("slot {slot_i} cannot Terastallize"));
                             }
                             if used_tera {
-                                return Err("cannot Terastallize two slots in the same turn".to_string());
+                                return Err(
+                                    "cannot Terastallize two slots in the same turn".to_string()
+                                );
                             }
                             used_tera = true;
                         }
@@ -1072,7 +1097,9 @@ impl ActionCandidate {
                     }
                 }
                 other => {
-                    return Err(format!("invalid nested slot action for slot {slot_i}: {other:?}"))
+                    return Err(format!(
+                        "invalid nested slot action for slot {slot_i}: {other:?}"
+                    ))
                 }
             }
         }
@@ -1097,9 +1124,9 @@ pub fn public_hp_fraction_for_ruleset(
         return (100, 100);
     }
     let pct = match status_ruleset {
-        StatusRuleset::Champions => ((hp as u32 * 100) / max_hp as u32).max(1).min(99) as u16,
+        StatusRuleset::Champions => ((hp as u32 * 100) / max_hp as u32).clamp(1, 99) as u16,
         StatusRuleset::Gen9Mainline => {
-            ((hp as u32 * 100 + max_hp as u32 - 1) / max_hp as u32).clamp(1, 99) as u16
+            (hp as u32 * 100).div_ceil(max_hp as u32).clamp(1, 99) as u16
         }
     };
     (pct, 100)
@@ -1250,37 +1277,52 @@ pub fn validate_viewer_isolation(events: &[PkAIEvent], viewer: Viewer) -> Vec<St
             } => {
                 ots = *open_team_sheets;
                 if seed.is_some() {
-                    violations.push(format!("event[{i}] start_battle leaked RNG seed to viewer={viewer}"));
+                    violations.push(format!(
+                        "event[{i}] start_battle leaked RNG seed to viewer={viewer}"
+                    ));
                 }
             }
             PkAIEvent::TeamPreview { opp_team, .. } if !ots => {
                 for mon in opp_team {
                     if mon.ability.is_some() {
-                        violations.push(format!("event[{i}] team_preview leaked opp ability under CTS"));
+                        violations.push(format!(
+                            "event[{i}] team_preview leaked opp ability under CTS"
+                        ));
                     }
                     if mon.item.is_some() {
-                        violations.push(format!("event[{i}] team_preview leaked opp item under CTS"));
+                        violations
+                            .push(format!("event[{i}] team_preview leaked opp item under CTS"));
                     }
                     if mon.nature.is_some() {
-                        violations.push(format!("event[{i}] team_preview leaked opp nature under CTS"));
+                        violations.push(format!(
+                            "event[{i}] team_preview leaked opp nature under CTS"
+                        ));
                     }
                     if mon.sp.is_some() {
                         violations.push(format!("event[{i}] team_preview leaked opp sp under CTS"));
                     }
                     if mon.evs.is_some() {
-                        violations.push(format!("event[{i}] team_preview leaked opp evs under CTS"));
+                        violations
+                            .push(format!("event[{i}] team_preview leaked opp evs under CTS"));
                     }
                     if mon.ivs.is_some() {
-                        violations.push(format!("event[{i}] team_preview leaked opp ivs under CTS"));
+                        violations
+                            .push(format!("event[{i}] team_preview leaked opp ivs under CTS"));
                     }
                     if mon.tera_type.is_some() {
-                        violations.push(format!("event[{i}] team_preview leaked opp tera_type under CTS"));
+                        violations.push(format!(
+                            "event[{i}] team_preview leaked opp tera_type under CTS"
+                        ));
                     }
                     if mon.stats.is_some() {
-                        violations.push(format!("event[{i}] team_preview leaked opp stats under CTS"));
+                        violations.push(format!(
+                            "event[{i}] team_preview leaked opp stats under CTS"
+                        ));
                     }
                     if mon.moves.is_some() {
-                        violations.push(format!("event[{i}] team_preview leaked opp moves under CTS"));
+                        violations.push(format!(
+                            "event[{i}] team_preview leaked opp moves under CTS"
+                        ));
                     }
                 }
             }
@@ -1295,12 +1337,12 @@ pub fn validate_viewer_isolation(events: &[PkAIEvent], viewer: Viewer) -> Vec<St
             | PkAIEvent::Replace { side, hp_den, .. }
             | PkAIEvent::Damage { side, hp_den, .. }
             | PkAIEvent::Heal { side, hp_den, .. }
-            | PkAIEvent::Revive { side, hp_den, .. } => {
-                if own_side != Some(*side) && *hp_den != 100 && *hp_den != 0 {
-                    violations.push(format!(
-                        "event[{i}] leaked exact opp max_hp={hp_den} (expected 100)"
-                    ));
-                }
+            | PkAIEvent::Revive { side, hp_den, .. }
+                if own_side != Some(*side) && *hp_den != 100 && *hp_den != 0 =>
+            {
+                violations.push(format!(
+                    "event[{i}] leaked exact opp max_hp={hp_den} (expected 100)"
+                ));
             }
             _ => {}
         }
@@ -1348,13 +1390,31 @@ mod tests {
 
     #[test]
     fn bound_check_rejects_invalid_indices() {
-        assert!(serde_json::from_value::<PkAIEvent>(json!({"type":"faint","side":2,"slot":0,"mon_id":0})).is_err());
-        assert!(serde_json::from_value::<PkAIEvent>(json!({"type":"faint","side":0,"slot":2,"mon_id":0})).is_err());
-        assert!(serde_json::from_value::<PkAIEvent>(json!({"type":"faint","side":0,"slot":0,"mon_id":6})).is_err());
-        assert!(serde_json::from_value::<PkAIAction>(json!({"type":"move","slot":0,"move_slot":4})).is_err());
-        assert!(serde_json::from_value::<PkAIEvent>(json!({"type":"boost","side":0,"slot":0,"mon_id":0,"stat":"atk","delta":7})).is_err());
+        assert!(serde_json::from_value::<PkAIEvent>(
+            json!({"type":"faint","side":2,"slot":0,"mon_id":0})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<PkAIEvent>(
+            json!({"type":"faint","side":0,"slot":2,"mon_id":0})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<PkAIEvent>(
+            json!({"type":"faint","side":0,"slot":0,"mon_id":6})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<PkAIAction>(
+            json!({"type":"move","slot":0,"move_slot":4})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<PkAIEvent>(
+            json!({"type":"boost","side":0,"slot":0,"mon_id":0,"stat":"atk","delta":7})
+        )
+        .is_err());
         assert!(serde_json::from_value::<PkAIEvent>(json!({"type":"set_boosts","side":0,"slot":0,"mon_id":0,"boosts":[7,0,0,0,0,0,0],"source":"bad"})).is_err());
-        assert!(serde_json::from_value::<PkAIEvent>(json!({"type":"end_battle","winner":2,"turns":5,"reason":"ko"})).is_err());
+        assert!(serde_json::from_value::<PkAIEvent>(
+            json!({"type":"end_battle","winner":2,"turns":5,"reason":"ko"})
+        )
+        .is_err());
     }
 
     #[test]

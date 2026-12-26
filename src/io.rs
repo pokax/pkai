@@ -25,7 +25,8 @@ pub fn write_events_file(path: &Path, events: &[PkAIEvent]) -> Result<usize, Str
     let write_all = |mut w: Box<dyn Write>| -> Result<usize, String> {
         for ev in events {
             serde_json::to_writer(&mut w, ev).map_err(|e| format!("serialize error: {e}"))?;
-            w.write_all(b"\n").map_err(|e| format!("write error: {e}"))?;
+            w.write_all(b"\n")
+                .map_err(|e| format!("write error: {e}"))?;
         }
         w.flush().map_err(|e| format!("flush error: {e}"))?;
         Ok(events.len())
@@ -67,8 +68,13 @@ pub fn read_events_file(path: &Path) -> Result<Vec<PkAIEvent>, String> {
         if trimmed.is_empty() {
             continue;
         }
-        let ext_ev: EventExt = serde_json::from_str(trimmed)
-            .map_err(|e| format!("PkAI parse error at {}:{}: {e}", path.display(), line_no + 1))?;
+        let ext_ev: EventExt = serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "PkAI parse error at {}:{}: {e}",
+                path.display(),
+                line_no + 1
+            )
+        })?;
         events.push(ext_ev.event);
     }
     Ok(events)

@@ -10,7 +10,49 @@
 //!   `filter_event_for_viewer_with_ruleset`, `validate_viewer_isolation`).
 //! - Quantized action codecs & Showdown choice formatting (`codec::*`).
 //! - Pure bidirectional Pokémon Showdown protocol translator (`ps_adapter::ShowdownAdapter`).
-//! - Streaming `.pkai.jsonl`, `.pkai.jsonl.zst`, and `.pkai.jsonl.gz` event I/O (`io::*`).
+//! - Native Rust `.pkai.jsonl`, `.pkai.jsonl.zst`, and `.pkai.jsonl.gz` event I/O (`io::*`).
+//!
+//! # Example
+//!
+//! ```rust
+//! use pkai::{
+//!     pkai_to_showdown_choice, validate_viewer_isolation, GimmickChoice, PkAIAction,
+//!     RulesetSpec, ShowdownAdapter, TargetSlot, Viewer,
+//! };
+//!
+//! let mut adapter = ShowdownAdapter::new(
+//!     0,
+//!     "gen9championsbssregmd",
+//!     false,
+//!     3,
+//!     1,
+//!     RulesetSpec::default(),
+//! )
+//! .unwrap();
+//!
+//! let ps_logs: Vec<String> = [
+//!     "|poke|p1|Lucario, L50, M",
+//!     "|poke|p2|Garchomp, L50, F",
+//!     "|teampreview|3",
+//!     "|switch|p1a: Lucario|Lucario, L50, M|147/147",
+//!     "|switch|p2a: Garchomp|Garchomp, L50, F|100/100",
+//!     "|turn|1",
+//! ]
+//! .iter()
+//! .map(|s| s.to_string())
+//! .collect();
+//!
+//! let events = adapter.parse_protocol(&ps_logs, None).unwrap();
+//! assert!(validate_viewer_isolation(&events, Viewer::P1).is_empty());
+//!
+//! let action = PkAIAction::Move {
+//!     slot: 0,
+//!     move_slot: 1,
+//!     gimmick: GimmickChoice::Mega,
+//!     target: TargetSlot::None,
+//! };
+//! assert_eq!(pkai_to_showdown_choice(&action, &[0, 2, 4]).unwrap(), "move 2 mega");
+//! ```
 
 pub mod codec;
 pub mod event;
