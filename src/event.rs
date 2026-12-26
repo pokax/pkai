@@ -777,6 +777,60 @@ pub enum PkAIEvent {
 }
 
 impl PkAIEvent {
+    /// Remap `mon_id` from `true_mon` to `fake_mon` for all active-slot battle events belonging
+    /// to `target_side` while an `Illusion` disguise is active, preventing CTS identity leaks
+    /// to opponents and spectators prior to `PkAIEvent::Replace`.
+    pub fn remap_active_illusion(&mut self, target_side: Side, true_mon: MonId, fake_mon: MonId) {
+        if true_mon == fake_mon {
+            return;
+        }
+        let target_ref: Option<(Side, &mut MonId)> = match self {
+            Self::Mega { side, mon_id, .. }
+            | Self::Terastallize { side, mon_id, .. }
+            | Self::Dynamax { side, mon_id, .. }
+            | Self::FormeChange { side, mon_id, .. }
+            | Self::TypeChange { side, mon_id, .. }
+            | Self::AbilityChange { side, mon_id, .. }
+            | Self::MoveSetChange { side, mon_id, .. }
+            | Self::Move { side, mon_id, .. }
+            | Self::Miss { side, mon_id, .. }
+            | Self::Immune { side, mon_id, .. }
+            | Self::Activate { side, mon_id, .. }
+            | Self::Damage { side, mon_id, .. }
+            | Self::Heal { side, mon_id, .. }
+            | Self::Status { side, mon_id, .. }
+            | Self::CureStatus { side, mon_id, .. }
+            | Self::Cant { side, mon_id, .. }
+            | Self::Boost { side, mon_id, .. }
+            | Self::SetBoosts { side, mon_id, .. }
+            | Self::Volatile { side, mon_id, .. }
+            | Self::RevealAbility { side, mon_id, .. }
+            | Self::RevealItem { side, mon_id, .. }
+            | Self::PpChange { side, mon_id, .. }
+            | Self::Faint { side, mon_id, .. } => Some((*side, mon_id)),
+            Self::StartBattle { .. }
+            | Self::TeamPreview { .. }
+            | Self::Request { .. }
+            | Self::Choice { .. }
+            | Self::Turn { .. }
+            | Self::Switch { .. }
+            | Self::Replace { .. }
+            | Self::SwapPositions { .. }
+            | Self::Weather { .. }
+            | Self::Terrain { .. }
+            | Self::FieldEffect { .. }
+            | Self::SideCondition { .. }
+            | Self::SlotCondition { .. }
+            | Self::Revive { .. }
+            | Self::EndBattle { .. } => None,
+        };
+        if let Some((s, mid)) = target_ref {
+            if s == target_side && *mid == true_mon {
+                *mid = fake_mon;
+            }
+        }
+    }
+
     /// Validate cross-field semantic invariants (such as `StartBattle.shape` vs `game_type`).
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -2181,5 +2235,49 @@ mod tests {
             public_hp_fraction(199, 200, HpRounding::MainlineCeil),
             (99, 100)
         );
+    }
+
+    #[test]
+    fn remap_active_illusion_masks_battle_events_without_touching_replace() {
+        let true_id = MonId::new(1).unwrap();
+        let fake_id = MonId::new(4).unwrap();
+        let mut mv = PkAIEvent::Move {
+            side: Side::P1,
+            slot: Slot::A,
+            mon_id: true_id,
+            move_id: "lowkick".to_string(),
+            targets: vec![TargetRef {
+                side: Side::P2,
+                slot: Slot::A,
+            }],
+            spread: false,
+            failed: false,
+        };
+        mv.remap_active_illusion(Side::P1, true_id, fake_id);
+        assert!(matches!(mv, PkAIEvent::Move { mon_id, .. } if mon_id == fake_id));
+
+        let mut opp_mv = PkAIEvent::Move {
+            side: Side::P2,
+            slot: Slot::A,
+            mon_id: true_id,
+            move_id: "tackle".to_string(),
+            targets: Vec::new(),
+            spread: false,
+            failed: false,
+        };
+        opp_mv.remap_active_illusion(Side::P1, true_id, fake_id);
+        assert!(matches!(opp_mv, PkAIEvent::Move { mon_id, .. } if mon_id == true_id));
+
+        let mut rep = PkAIEvent::Replace {
+            side: Side::P1,
+            slot: Slot::A,
+            true_mon_id: true_id,
+            species: "zoroarkhisui".to_string(),
+            hp_num: 100,
+            hp_den: 100,
+            status: None,
+        };
+        rep.remap_active_illusion(Side::P1, true_id, fake_id);
+        assert!(matches!(rep, PkAIEvent::Replace { true_mon_id, .. } if true_mon_id == true_id));
     }
 }

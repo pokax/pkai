@@ -95,6 +95,12 @@ fn parse_ident(ident: &str) -> Option<(Side, Slot, String)> {
     Some((side, slot, norm))
 }
 
+#[inline]
+fn is_active_slot_ident(ident: &str) -> bool {
+    let bytes = ident.trim().as_bytes();
+    bytes.len() >= 3 && matches!(bytes[2], b'a' | b'b')
+}
+
 /// Strip Showdown `[from] `, `move: `, `ability: `, `item: ` wrappers into a clean normalized source.
 fn clean_source(raw: &str) -> String {
     let s = raw.trim();
@@ -194,6 +200,8 @@ fn parse_showteam_packed(packed: &str) -> Vec<OtsSheetEntry> {
     entries
 }
 
+type SwitchSnapshot = (MonId, (u16, u16), Option<MajorStatus>);
+
 /// Stateful Pokémon Showdown protocol -> viewer-isolated `PkAI v3.0` translator (Singles & Doubles).
 #[derive(Clone, Debug)]
 pub struct ShowdownAdapter {
@@ -227,6 +235,13 @@ pub struct ShowdownAdapter {
     wish_turns_rem: [[u8; 2]; 2],
     /// Per-slot flag when Showdown's latest active move list had length 1 (`struggle`/`recharge`/`lockedmove`).
     last_single_move_request: [bool; 2],
+    /// Suppresses `RevealItem` on the next `|-heal|` after `[from] stealeat` (`Pluck`/`Bug Bite`).
+    suppress_next_heal_item: bool,
+    /// Own party slots whose ability is `Illusion` (for resolving disguised own `|switch|` via `|request|`).
+    own_has_illusion: [bool; 6],
+    /// Saved pre-switch `(mon_id, hp, status)` for the mon targeted by the last `|switch|` in `[side][slot]`,
+    /// enabling exact HP/status restoration & transfer when `|replace|` breaks `Illusion`.
+    pre_switch_snapshot: [[Option<SwitchSnapshot>; 2]; 2],
 }
 
 impl ShowdownAdapter {
@@ -271,6 +286,9 @@ impl ShowdownAdapter {
             item_consumed: [[false; 6]; 2],
             wish_turns_rem: [[0; 2]; 2],
             last_single_move_request: [false; 2],
+            suppress_next_heal_item: false,
+            own_has_illusion: [false; 6],
+            pre_switch_snapshot: [[None; 2]; 2],
         })
     }
 
@@ -354,6 +372,24 @@ impl ShowdownAdapter {
         self.active_mon(side, slot)
     }
 
+    /// Resolve an ident string, preferring the currently active mon in `(side, slot)` when the
+    /// Showdown ident carries an active slot marker (`p1a:`/`p2a:`/`p1b:`/`p2b:`), so hits and
+    /// effects on an `Illusion`-disguised active Pokémon always target the real active `MonId`.
+    fn resolve_ident_target(
+        &self,
+        raw_ident: &str,
+        side: Side,
+        slot: Slot,
+        norm: &str,
+    ) -> Option<MonId> {
+        if is_active_slot_ident(raw_ident) {
+            if let Some(mid) = self.active_mon(side, slot) {
+                return Some(mid);
+            }
+        }
+        self.resolve_existing_or_active(side, slot, norm)
+    }
+
     /// Emit `RevealAbility` or `RevealItem` whenever Showdown tags a line with
     /// `[from] ability: <name>` or `[from] item: <name>` (taking `[of] <ident>` as owner if present).
     fn maybe_emit_from_source(
@@ -369,7 +405,7 @@ impl ShowdownAdapter {
         for &p in parts.iter().skip(3) {
             if let Some(rest) = p.strip_prefix("[of] ") {
                 if let Some((s, sl, norm)) = parse_ident(rest) {
-                    if let Some(mid) = self.resolve_existing_or_active(s, sl, &norm) {
+                    if let Some(mid) = self.resolve_ident_target(rest, s, sl, &norm) {
                         of_target = Some((s, sl, mid));
                     }
                 }
@@ -380,7 +416,21 @@ impl ShowdownAdapter {
             }
         }
         let target = of_target.or(default_target);
-        if let (Some(ab), Some((s, sl, mid))) = (from_ability, target) {
+        // Abilities where Showdown logs `[of] <other>` (the attacker/victim) while the ability
+        // belongs to the primary subject (`default_target`):
+        // - `|-heal|p1a: Orthworm|...|[from] ability: Earth Eater|[of] p2a: Espeon`
+        // - `|-heal|p1a: Politoed|...|[from] ability: Water Absorb|[of] p2a: Attacker`
+        // - `|-heal|p1a: Dedenne|...|[from] ability: Cheek Pouch|[of] p2a: Lopunny`
+        // - `|-item|p2a: Delphox|Hard Stone|[from] ability: Magician|[of] p1a: Overqwil`
+        // - `|-item|p2a: Weavile|Focus Sash|[from] ability: Pickpocket|[of] p1a: Victim`
+        let ab_target = match from_ability.as_deref() {
+            Some(
+                "cheekpouch" | "magician" | "pickpocket" | "eartheater" | "waterabsorb"
+                | "voltabsorb" | "dryskin",
+            ) => default_target,
+            _ => target,
+        };
+        if let (Some(ab), Some((s, sl, mid))) = (from_ability, ab_target) {
             if !ab.is_empty() {
                 if self.active_mon(s, sl) == Some(mid) {
                     self.active_ability[s.as_usize()][sl.as_usize()] = ab.clone();
@@ -453,7 +503,28 @@ impl ShowdownAdapter {
         let mut last_move_out_idx: Option<(usize, Side, Slot)> = None;
         let mut pending_slot_cond: Option<(Side, Slot, String)> = None;
 
-        for raw in log_lines {
+        // Track last switch line index per viewer slot so own-side Illusion disguises can be
+        // resolved directly against `req_val`'s true active Pokémon.
+        let last_own_switch_idx = [0usize, 1usize].map(|sl_i| {
+            let want_prefix = format!(
+                "|switch|p{}{}:",
+                self.viewer_side.as_u8() + 1,
+                if sl_i == 0 { 'a' } else { 'b' }
+            );
+            let want_drag = format!(
+                "|drag|p{}{}:",
+                self.viewer_side.as_u8() + 1,
+                if sl_i == 0 { 'a' } else { 'b' }
+            );
+            log_lines
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, l)| l.starts_with(&want_prefix) || l.starts_with(&want_drag))
+                .map(|(i, _)| i)
+        });
+
+        for (line_idx, raw) in log_lines.iter().enumerate() {
             if !raw.starts_with('|') {
                 continue;
             }
@@ -587,6 +658,7 @@ impl ShowdownAdapter {
                 "turn" if parts.len() >= 3 => {
                     self.pending_crit = None;
                     self.pending_eff = None;
+                    self.suppress_next_heal_item = false;
                     last_move_out_idx = None;
                     if let Ok(t) = parts[2].trim().parse::<u16>() {
                         self.turn = t;
@@ -599,10 +671,58 @@ impl ShowdownAdapter {
                     };
                     self.pending_crit = None;
                     self.pending_eff = None;
+                    self.suppress_next_heal_item = false;
                     last_move_out_idx = None;
-                    let (sp, base_sp, _, _) = parse_details(parts[3]);
-                    let mid = self.resolve_mon_id(side, &norm, &sp, &base_sp);
+                    let (mut sp, base_sp, _, _) = parse_details(parts[3]);
+                    let mut mid = self.resolve_mon_id(side, &norm, &sp, &base_sp);
+                    let mut disguised_as: Option<MonId> = None;
                     let (hp_n, hp_d, st) = parse_hp_status(parts[4]);
+
+                    // Resolve own-side Illusion disguise from `req_val`'s true active mon when
+                    // this is the final switch for our own slot in this protocol chunk.
+                    if side == self.viewer_side
+                        && self.own_has_illusion.iter().any(|&x| x)
+                        && last_own_switch_idx[slot.as_usize()] == Some(line_idx)
+                    {
+                        if let Some(mons) = req_val
+                            .as_ref()
+                            .and_then(|r| r.get("side"))
+                            .and_then(|s| s.get("pokemon"))
+                            .and_then(|p| p.as_array())
+                        {
+                            let mut active_slot_seen = 0usize;
+                            for p in mons {
+                                if p.get("active").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                    if active_slot_seen == slot.as_usize() {
+                                        let (rsp, rbase, _, _) =
+                                            parse_details(p["details"].as_str().unwrap_or(""));
+                                        let rnorm = parse_ident(p["ident"].as_str().unwrap_or(""))
+                                            .map(|(_, _, n)| n)
+                                            .unwrap_or_default();
+                                        let real_mid =
+                                            self.resolve_mon_id(side, &rnorm, &rsp, &rbase);
+                                        if real_mid != mid
+                                            && self.own_has_illusion[real_mid.as_usize()]
+                                        {
+                                            disguised_as = Some(mid);
+                                            mid = real_mid;
+                                            sp = rsp;
+                                        }
+                                        break;
+                                    }
+                                    active_slot_seen += 1;
+                                }
+                            }
+                        }
+                    }
+
+                    // Snapshot target slot's pre-switch HP/status in case it is an Illusion disguise
+                    // that will later be undone by `|replace|`.
+                    let prev_hp = self.last_hp[side.as_usize()][mid.as_usize()];
+                    let prev_st = self.last_status[side.as_usize()][mid.as_usize()];
+                    self.pre_switch_snapshot[side.as_usize()][slot.as_usize()] =
+                        Some((mid, prev_hp, prev_st));
+
                     self.active_mon_id[side.as_usize()][slot.as_usize()] = Some(mid);
                     self.active_boosts[side.as_usize()][slot.as_usize()] = [BoostStage::ZERO; 7];
                     self.active_ability[side.as_usize()][slot.as_usize()].clear();
@@ -613,7 +733,7 @@ impl ShowdownAdapter {
                         side,
                         slot,
                         mon_id: mid,
-                        disguised_as: None,
+                        disguised_as,
                         species: sp,
                         hp_num: hp_n,
                         hp_den: hp_d,
@@ -645,10 +765,30 @@ impl ShowdownAdapter {
                     };
                     let (sp, base_sp, _, _) = parse_details(parts[3]);
                     let mid = self.resolve_mon_id(side, &norm, &sp, &base_sp);
-                    let (hp_n, hp_d, st) = parts
-                        .get(4)
-                        .map(|s| parse_hp_status(s))
-                        .unwrap_or((100, 100, None));
+                    let fake_active = self.active_mon(side, slot);
+                    // Showdown's `|replace|ident|details` omits HP: transfer the active slot's
+                    // current HP/status to the real mon and restore the disguise mon's snapshot.
+                    let (hp_n, hp_d, st) = if let Some(hp_str) = parts.get(4) {
+                        parse_hp_status(hp_str)
+                    } else if let Some(fmid) = fake_active {
+                        let cur_hp = self.last_hp[side.as_usize()][fmid.as_usize()];
+                        let cur_st = self.last_status[side.as_usize()][fmid.as_usize()];
+                        if fmid != mid {
+                            if let Some((snap_mid, snap_hp, snap_st)) =
+                                self.pre_switch_snapshot[side.as_usize()][slot.as_usize()].take()
+                            {
+                                if snap_mid == fmid {
+                                    self.last_hp[side.as_usize()][fmid.as_usize()] = snap_hp;
+                                    self.last_status[side.as_usize()][fmid.as_usize()] = snap_st;
+                                }
+                            }
+                        }
+                        (cur_hp.0, cur_hp.1, cur_st)
+                    } else {
+                        let cur_hp = self.last_hp[side.as_usize()][mid.as_usize()];
+                        let cur_st = self.last_status[side.as_usize()][mid.as_usize()];
+                        (cur_hp.0, cur_hp.1, cur_st)
+                    };
                     self.active_mon_id[side.as_usize()][slot.as_usize()] = Some(mid);
                     self.last_hp[side.as_usize()][mid.as_usize()] = (hp_n, hp_d);
                     self.last_status[side.as_usize()][mid.as_usize()] = st;
@@ -810,12 +950,14 @@ impl ShowdownAdapter {
                     };
                     self.pending_crit = None;
                     self.pending_eff = None;
+                    self.suppress_next_heal_item = false;
                     let mv_id = to_id(parts[3]);
                     last_move_id = mv_id.clone();
                     last_move_actor = Some(TargetRef { side, slot });
                     let mut targets = Vec::new();
                     let mut spread = false;
                     let mut failed = false;
+                    let mut from_tag: Option<&str> = None;
                     if let Some(t_str) = parts.get(4) {
                         if let Some((ts, tsl, _)) = parse_ident(t_str) {
                             targets.push(TargetRef {
@@ -838,20 +980,58 @@ impl ShowdownAdapter {
                             }
                         } else if extra == "[still]" {
                             failed = true;
+                        } else if let Some(rest) = extra.strip_prefix("[from] ") {
+                            from_tag = Some(rest.trim());
                         }
                     }
-                    // Track own PP decrement matching Pressure across ALL targeted opposing slots!
-                    if side == self.viewer_side {
-                        let opp_side = side.opponent();
-                        let pressure_hits: u8 = targets
+                    // Reflected moves (`[from] ability: Magic Bounce` / `[from] ability: Dancer`):
+                    // reveal the bouncer's ability without polluting its tracked moveset or PP!
+                    if let Some(ft) = from_tag {
+                        if let Some(ab_raw) = ft.strip_prefix("ability: ") {
+                            let ab_id = to_id(ab_raw);
+                            if !ab_id.is_empty() {
+                                self.active_ability[side.as_usize()][slot.as_usize()] =
+                                    ab_id.clone();
+                                out.push(PkAIEvent::RevealAbility {
+                                    side,
+                                    slot,
+                                    mon_id: mid,
+                                    ability: ab_id,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    let is_free_pp = from_tag.is_some_and(|ft| {
+                        ft == "lockedmove" || ft.starts_with("move: ") || ft == "Pursuit"
+                    });
+                    let opp_side = side.opponent();
+                    let is_must_pressure = matches!(
+                        mv_id.as_str(),
+                        "spikes" | "stealthrock" | "toxicspikes" | "imprison" | "snatch"
+                    );
+                    let pressure_hits: u8 = if is_must_pressure {
+                        self.active_mon_id[opp_side.as_usize()]
+                            .iter()
+                            .enumerate()
+                            .filter(|&(sl, mid)| {
+                                mid.is_some()
+                                    && self.active_ability[opp_side.as_usize()][sl] == "pressure"
+                            })
+                            .count() as u8
+                    } else {
+                        targets
                             .iter()
                             .filter(|t| {
                                 t.side == opp_side
                                     && self.active_ability[opp_side.as_usize()][t.slot.as_usize()]
                                         == "pressure"
                             })
-                            .count() as u8;
-                        let dec = 1u8.saturating_add(pressure_hits);
+                            .count() as u8
+                    };
+                    let dec = 1u8.saturating_add(pressure_hits);
+                    // Track own PP decrement matching Pressure across ALL targeted opposing slots!
+                    if !is_free_pp && side == self.viewer_side {
                         for (m, pp) in self.own_move_pp[mid.as_usize()].iter_mut().flatten() {
                             if *m == mv_id {
                                 *pp = pp.saturating_sub(dec);
@@ -869,6 +1049,17 @@ impl ShowdownAdapter {
                         spread,
                         failed,
                     });
+                    if is_free_pp {
+                        // Compensate for the 1+pressure PP deduction `Tracker::feed(Move)` applies
+                        // on `[from] lockedmove` / `Sleep Talk` / `Copycat` continuations.
+                        out.push(PkAIEvent::PpChange {
+                            side,
+                            slot,
+                            mon_id: mid,
+                            move_id: mv_id.clone(),
+                            delta: dec as i8,
+                        });
+                    }
                     last_move_out_idx = Some((mv_idx, side, slot));
                     if !failed && (mv_id == "wish" || mv_id == "healingwish") {
                         pending_slot_cond = Some((side, slot, mv_id));
@@ -981,21 +1172,30 @@ impl ShowdownAdapter {
                     if let Some(item_raw) = raw_eff.strip_prefix("item: ") {
                         let it_id = to_id(item_raw);
                         let consumed = parts.iter().skip(4).any(|&p| p == "[consumed]");
-                        if consumed {
-                            self.item_consumed[side.as_usize()][mid.as_usize()] = true;
-                        }
-                        if consumed || !self.item_consumed[side.as_usize()][mid.as_usize()] {
-                            out.push(PkAIEvent::RevealItem {
-                                side,
-                                slot,
-                                mon_id: mid,
-                                item: it_id.clone(),
-                                state: if consumed {
-                                    ItemState::Consumed
-                                } else {
-                                    ItemState::Held
-                                },
-                            });
+                        // When `Fling` throws a Berry at the opponent OR `Bug Bite` / `Pluck` steals
+                        // and eats the opponent's Berry (`|-activate|...|item: Leppa Berry|...|[consumed]`),
+                        // do NOT mark the consumer's OWN held item as consumed or revealed!
+                        let is_external_item = (last_move_id == "fling"
+                            && last_move_actor.is_some_and(|a| a.side != side || a.slot != slot))
+                            || last_move_id == "bugbite"
+                            || last_move_id == "pluck";
+                        if !is_external_item {
+                            if consumed {
+                                self.item_consumed[side.as_usize()][mid.as_usize()] = true;
+                            }
+                            if consumed || !self.item_consumed[side.as_usize()][mid.as_usize()] {
+                                out.push(PkAIEvent::RevealItem {
+                                    side,
+                                    slot,
+                                    mon_id: mid,
+                                    item: it_id.clone(),
+                                    state: if consumed {
+                                        ItemState::Consumed
+                                    } else {
+                                        ItemState::Held
+                                    },
+                                });
+                            }
                         }
                         if it_id == "leppaberry" {
                             if let Some(mv_name) = parts.get(4) {
@@ -1037,8 +1237,69 @@ impl ShowdownAdapter {
                                 side,
                                 slot,
                                 mon_id: mid,
-                                ability: ab_id,
+                                ability: ab_id.clone(),
                             });
+                            // `|-activate|p2a: Cofagrigus|ability: Mummy|p1a: Gardevoir|[ability] Synchronize`
+                            // (and `Lingering Aroma`) also overwrites the attacker's ability!
+                            if (ab_id == "mummy" || ab_id == "lingeringaroma") && parts.len() >= 5 {
+                                if let Some((ts, tsl, tnorm)) = parse_ident(parts[4]) {
+                                    if let Some(tmid) =
+                                        self.resolve_ident_target(parts[4], ts, tsl, &tnorm)
+                                    {
+                                        let old_ab = parts
+                                            .iter()
+                                            .skip(5)
+                                            .find_map(|&p| p.strip_prefix("[ability] ").map(to_id));
+                                        self.active_ability[ts.as_usize()][tsl.as_usize()] =
+                                            ab_id.clone();
+                                        out.push(PkAIEvent::AbilityChange {
+                                            side: ts,
+                                            slot: tsl,
+                                            mon_id: tmid,
+                                            ability: ab_id,
+                                            old_ability: old_ab,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else if eff == "skillswap" {
+                        // `|-activate|p1a: User|Skill Swap|GainedAb|GivenAb|[of] p2a: Target`
+                        if let (Some(ab_user_raw), Some(ab_target_raw)) =
+                            (parts.get(4), parts.get(5))
+                        {
+                            let ab_user = to_id(ab_user_raw);
+                            let ab_target = to_id(ab_target_raw);
+                            if !ab_user.is_empty() && !ab_target.is_empty() {
+                                self.active_ability[side.as_usize()][slot.as_usize()] =
+                                    ab_user.clone();
+                                out.push(PkAIEvent::AbilityChange {
+                                    side,
+                                    slot,
+                                    mon_id: mid,
+                                    ability: ab_user.clone(),
+                                    old_ability: Some(ab_target.clone()),
+                                });
+                                for &p in parts.iter().skip(6) {
+                                    if let Some(rest) = p.strip_prefix("[of] ") {
+                                        if let Some((os, osl, norm)) = parse_ident(rest) {
+                                            if let Some(omid) =
+                                                self.resolve_ident_target(rest, os, osl, &norm)
+                                            {
+                                                self.active_ability[os.as_usize()]
+                                                    [osl.as_usize()] = ab_target.clone();
+                                                out.push(PkAIEvent::AbilityChange {
+                                                    side: os,
+                                                    slot: osl,
+                                                    mon_id: omid,
+                                                    ability: ab_target.clone(),
+                                                    old_ability: Some(ab_user.clone()),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     } else if eff == "eeriespell" || eff == "spite" {
                         if let (Some(mv_name), Some(ded_s)) = (parts.get(4), parts.get(5)) {
@@ -1080,11 +1341,55 @@ impl ShowdownAdapter {
                         effect: eff,
                     });
                 }
+                "-block" if parts.len() >= 4 => {
+                    // `|-block|p1a: Alcremie|ability: Sweet Veil|[of] p1a: Alcremie`
+                    // `|-block|p2a: Target|ability: Aroma Veil|[of] p2a: Target`
+                    let Some((side, slot, _)) = parse_ident(parts[2]) else {
+                        continue;
+                    };
+                    let Some(mid) = self.active_mon(side, slot) else {
+                        continue;
+                    };
+                    let raw_eff = parts[3].trim();
+                    let of_target = parts.iter().skip(4).find_map(|&p| {
+                        let rest = p.strip_prefix("[of] ")?;
+                        let (os, osl, norm) = parse_ident(rest)?;
+                        let omid = self.resolve_ident_target(rest, os, osl, &norm)?;
+                        Some((os, osl, omid))
+                    });
+                    let (ts, tsl, tmid) = of_target.unwrap_or((side, slot, mid));
+                    if let Some(ab_raw) = raw_eff.strip_prefix("ability: ") {
+                        let ab_id = to_id(ab_raw);
+                        if !ab_id.is_empty() {
+                            if self.active_mon(ts, tsl) == Some(tmid) {
+                                self.active_ability[ts.as_usize()][tsl.as_usize()] = ab_id.clone();
+                            }
+                            out.push(PkAIEvent::RevealAbility {
+                                side: ts,
+                                slot: tsl,
+                                mon_id: tmid,
+                                ability: ab_id,
+                            });
+                        }
+                    } else if let Some(it_raw) = raw_eff.strip_prefix("item: ") {
+                        let it_id = to_id(it_raw);
+                        if !it_id.is_empty() && !self.item_consumed[ts.as_usize()][tmid.as_usize()]
+                        {
+                            out.push(PkAIEvent::RevealItem {
+                                side: ts,
+                                slot: tsl,
+                                mon_id: tmid,
+                                item: it_id,
+                                state: ItemState::Held,
+                            });
+                        }
+                    }
+                }
                 "-damage" if parts.len() >= 4 => {
                     let Some((side, slot, norm)) = parse_ident(parts[2]) else {
                         continue;
                     };
-                    let Some(mid) = self.resolve_existing_or_active(side, slot, &norm) else {
+                    let Some(mid) = self.resolve_ident_target(parts[2], side, slot, &norm) else {
                         continue;
                     };
                     let (hp_n, hp_d, _) = parse_hp_status(parts[3]);
@@ -1130,17 +1435,30 @@ impl ShowdownAdapter {
                     let Some((side, slot, norm)) = parse_ident(parts[2]) else {
                         continue;
                     };
-                    let Some(mid) = self.resolve_existing_or_active(side, slot, &norm) else {
+                    let Some(mid) = self.resolve_ident_target(parts[2], side, slot, &norm) else {
                         continue;
                     };
-                    let (hp_n, hp_d, _) = parse_hp_status(parts[3]);
-                    self.last_hp[side.as_usize()][mid.as_usize()] = (hp_n, hp_d);
-                    self.maybe_emit_from_source(&parts, Some((side, slot, mid)), true, &mut out);
                     let src = parts
                         .get(4)
                         .map(|s| clean_source(s))
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "heal".to_string());
+                    let is_silent = parts.iter().skip(4).any(|&p| p == "[silent]");
+                    // Suppress `[silent]` opponent bench Regenerator heals (CTS zero-leakage:
+                    // real HP becomes public only when the opponent switches back in).
+                    if is_silent && side != self.viewer_side && src == "regenerator" {
+                        continue;
+                    }
+                    let (hp_n, hp_d, _) = parse_hp_status(parts[3]);
+                    self.last_hp[side.as_usize()][mid.as_usize()] = (hp_n, hp_d);
+                    let allow_item = !self.suppress_next_heal_item;
+                    self.suppress_next_heal_item = false;
+                    self.maybe_emit_from_source(
+                        &parts,
+                        Some((side, slot, mid)),
+                        allow_item,
+                        &mut out,
+                    );
                     if src == "revivalblessing" {
                         out.push(PkAIEvent::Revive {
                             side,
@@ -1248,17 +1566,21 @@ impl ShowdownAdapter {
                     let Some((side, slot, norm)) = parse_ident(parts[2]) else {
                         continue;
                     };
-                    let Some(mid) = self.resolve_existing_or_active(side, slot, &norm) else {
+                    let Some(mid) = self.resolve_ident_target(parts[2], side, slot, &norm) else {
                         continue;
                     };
+                    let source = parts
+                        .get(4)
+                        .map(|s| clean_source(s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "cure".to_string());
+                    let is_silent = parts.iter().skip(4).any(|&p| p == "[silent]");
+                    if is_silent && side != self.viewer_side && source == "naturalcure" {
+                        continue;
+                    }
                     self.maybe_emit_from_source(&parts, Some((side, slot, mid)), true, &mut out);
                     self.last_status[side.as_usize()][mid.as_usize()] = None;
                     if let Ok(Some(st)) = MajorStatus::parse_opt(parts[3]) {
-                        let source = parts
-                            .get(4)
-                            .map(|s| clean_source(s))
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "cure".to_string());
                         out.push(PkAIEvent::CureStatus {
                             side,
                             slot,
@@ -1444,7 +1766,9 @@ impl ShowdownAdapter {
                         .map(|s| {
                             s.split(',')
                                 .filter_map(|t| {
-                                    StatStage::from_showdown_id(t).ok().map(|st| st.index())
+                                    StatStage::from_showdown_id(t.trim())
+                                        .ok()
+                                        .map(|st| st.index())
                                 })
                                 .collect()
                         })
@@ -1625,13 +1949,23 @@ impl ShowdownAdapter {
                                 }
                             }),
                         });
-                        if from_trace {
+                        let reveals_of_source = from_trace
+                            || parts.iter().skip(4).any(|&p| {
+                                p.starts_with("[from] move: Role Play")
+                                    || p.starts_with("[from] move: Entrainment")
+                                    || p.starts_with("[from] move: Doodle")
+                                    || p.starts_with("[from] ability: Receiver")
+                                    || p.starts_with("[from] ability: Power of Alchemy")
+                            });
+                        if reveals_of_source {
+                            let mut found_of = false;
                             for &p in parts.iter().skip(4) {
                                 if let Some(rest) = p.strip_prefix("[of] ") {
                                     if let Some((os, osl, norm)) = parse_ident(rest) {
                                         if let Some(omid) =
-                                            self.resolve_existing_or_active(os, osl, &norm)
+                                            self.resolve_ident_target(rest, os, osl, &norm)
                                         {
+                                            found_of = true;
                                             self.active_ability[os.as_usize()][osl.as_usize()] =
                                                 ab_id.clone();
                                             out.push(PkAIEvent::RevealAbility {
@@ -1642,6 +1976,26 @@ impl ShowdownAdapter {
                                             });
                                         }
                                     }
+                                }
+                            }
+                            // `|-ability|p1a: Grafaiai|Shield Dust|Unburden|[from] move: Doodle`
+                            // omits `[of]`; in Singles, the copied ability comes from the opposing active mon.
+                            if !found_of
+                                && self.shape.is_singles()
+                                && parts.iter().skip(4).any(|&p| {
+                                    p.starts_with("[from] move: Doodle")
+                                        || p.starts_with("[from] move: Role Play")
+                                })
+                            {
+                                let os = side.opponent();
+                                if let Some(omid) = self.active_mon(os, Slot::A) {
+                                    self.active_ability[os.as_usize()][0] = ab_id.clone();
+                                    out.push(PkAIEvent::RevealAbility {
+                                        side: os,
+                                        slot: Slot::A,
+                                        mon_id: omid,
+                                        ability: ab_id.clone(),
+                                    });
                                 }
                             }
                         }
@@ -1661,7 +2015,57 @@ impl ShowdownAdapter {
                     let Some(mid) = self.active_mon(side, slot) else {
                         continue;
                     };
+                    // Extract `[from] ability: Frisk/Pickup/Harvest/Magician/Pickpocket|[of] ...`.
+                    // Note: Showdown logs `|-enditem|victim|item|[silent]|[from] ability: Pickpocket|[of] victim`
+                    // where BOTH target and `[of]` are the victim — skip attributing Pickpocket there!
+                    let is_pickpocket_enditem = tag == "-enditem"
+                        && parts
+                            .iter()
+                            .skip(4)
+                            .any(|&p| p == "[from] ability: Pickpocket");
+                    if !is_pickpocket_enditem {
+                        self.maybe_emit_from_source(
+                            &parts,
+                            Some((side, slot, mid)),
+                            false,
+                            &mut out,
+                        );
+                    }
+                    if tag == "-enditem" && parts.iter().skip(4).any(|&p| p == "[from] stealeat") {
+                        self.suppress_next_heal_item = true;
+                    }
                     let item = to_id(parts[3]);
+                    // `Magician`, `Pickpocket`, `Symbiosis`, `Covet`, and `Thief` may transfer an
+                    // item via `|-item|thief|Item|[from] ...|[of] victim` without a separate
+                    // `|-enditem|` on the victim — emit `ItemState::Removed` on `[of]` directly!
+                    if tag == "-item"
+                        && parts.iter().skip(4).any(|&p| {
+                            p == "[from] ability: Magician"
+                                || p == "[from] ability: Pickpocket"
+                                || p == "[from] ability: Symbiosis"
+                                || p == "[from] move: Covet"
+                                || p == "[from] move: Thief"
+                        })
+                    {
+                        for &p in parts.iter().skip(4) {
+                            if let Some(rest) = p.strip_prefix("[of] ") {
+                                if let Some((os, osl, norm)) = parse_ident(rest) {
+                                    if let Some(omid) =
+                                        self.resolve_ident_target(rest, os, osl, &norm)
+                                    {
+                                        self.item_consumed[os.as_usize()][omid.as_usize()] = true;
+                                        out.push(PkAIEvent::RevealItem {
+                                            side: os,
+                                            slot: osl,
+                                            mon_id: omid,
+                                            item: item.clone(),
+                                            state: ItemState::Removed,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let state = if tag == "-enditem" {
                         self.item_consumed[side.as_usize()][mid.as_usize()] = true;
                         let is_removed = item == "airballoon"
@@ -1732,6 +2136,23 @@ impl ShowdownAdapter {
                     self.maybe_emit_from_source(&parts, Some((side, slot, mid)), true, &mut out);
                     let vol = clean_source(parts[3]);
                     let active = tag == "-start";
+
+                    // `|-start|p2a: Regigigas|ability: Slow Start` reveals the holder's ability!
+                    if active {
+                        if let Some(ab_raw) = parts[3].trim().strip_prefix("ability: ") {
+                            let ab_id = to_id(ab_raw);
+                            if !ab_id.is_empty() {
+                                self.active_ability[side.as_usize()][slot.as_usize()] =
+                                    ab_id.clone();
+                                out.push(PkAIEvent::RevealAbility {
+                                    side,
+                                    slot,
+                                    mon_id: mid,
+                                    ability: ab_id,
+                                });
+                            }
+                        }
+                    }
 
                     if !active && parts.iter().skip(4).any(|&p| p == "[partiallytrapped]") {
                         out.push(PkAIEvent::Volatile {
@@ -1931,6 +2352,7 @@ impl ShowdownAdapter {
                     .or_else(|| p.get("ability"))
                     .and_then(|v| v.as_str())
                     .map(to_id);
+                self.own_has_illusion[mid.as_usize()] = ability.as_deref() == Some("illusion");
                 let item = p.get("item").and_then(|v| v.as_str()).map(to_id);
                 let tera_type = p
                     .get("teraType")
@@ -2117,11 +2539,6 @@ impl ShowdownAdapter {
                         else {
                             continue;
                         };
-                        let Some(req_maxpp) =
-                            m.get("maxpp").and_then(|v| v.as_u64()).map(|x| x as u8)
-                        else {
-                            continue;
-                        };
                         if mv_id.is_empty() {
                             continue;
                         }
@@ -2141,15 +2558,6 @@ impl ShowdownAdapter {
                             }
                         } else if had_prev_moves {
                             moveset_changed = true;
-                        } else if req_pp != req_maxpp {
-                            let delta = (req_pp as i16 - req_maxpp as i16).clamp(-64, 64) as i8;
-                            out.push(PkAIEvent::PpChange {
-                                side: self.viewer_side,
-                                slot,
-                                mon_id: mid,
-                                move_id: mv_id.clone(),
-                                delta,
-                            });
                         }
                         self.own_move_pp[mid.as_usize()][ms] = Some((mv_id, req_pp));
                     }
@@ -2341,7 +2749,11 @@ impl ShowdownAdapter {
             let mut trapped = info
                 .get("trapped")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || info
+                    .get("maybeTrapped")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
             let mut legal_move_mask = 0u8;
             let mut move_target_masks = [target_mask::AUTO; 4];
             let mut can_struggle = false;
@@ -2685,6 +3097,142 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(
             e,
             PkAIEvent::Revive { side, hp_num: 96, hp_den: 192, .. } if *side == Side::P1
+        )));
+    }
+
+    #[test]
+    fn v301_handles_magic_bounce_free_pp_magician_mummy_block_maybe_trapped_and_external_berries() {
+        let mut adapter = ShowdownAdapter::new(
+            Side::P1,
+            "gen9championsbssregmd",
+            false,
+            FormatShape::SINGLES_63,
+            RulesetSpec::champions_reg_md(),
+        )
+        .unwrap();
+
+        let logs: Vec<String> = [
+            "|poke|p1|Orthworm, L50, M",
+            "|poke|p1|Zoroark-Hisui, L50, F",
+            "|poke|p1|Delphox, L50, F",
+            "|poke|p2|Espeon, L50, F",
+            "|poke|p2|Cofagrigus, L50, F",
+            "|poke|p2|Alcremie, L50, F",
+            "|teampreview|3",
+            "|switch|p1a: Orthworm|Orthworm, L50, M|166/166",
+            "|switch|p2a: Espeon|Espeon, L50, F|100/100",
+            "|turn|1",
+            // Magic Bounce reflected move reveals ability without recording move on Espeon
+            "|move|p1a: Orthworm|Stealth Rock|p2a: Espeon",
+            "|move|p2a: Espeon|Stealth Rock|p1a: Orthworm|[from] ability: Magic Bounce",
+            // Earth Eater heal `[of] p2a: Espeon` must attribute Earth Eater to p1a Orthworm (NOT Espeon!)
+            "|-heal|p1a: Orthworm|166/166|[from] ability: Earth Eater|[of] p2a: Espeon",
+            // Magician steals item without separate -enditem on victim
+            "|switch|p1a: Delphox|Delphox, L50, F|150/150",
+            "|-item|p1a: Delphox|Hard Stone|[from] ability: Magician|[of] p2a: Espeon",
+            // Fling Leppa Berry must NOT mark target's own item as consumed
+            "|move|p2a: Espeon|Fling|p1a: Delphox",
+            "|-activate|p1a: Delphox|item: Leppa Berry|Flamethrower|[consumed]",
+            "|-enditem|p2a: Espeon|Leppa Berry|[from] move: Fling",
+            // Mummy activates on defender and changes attacker's ability
+            "|switch|p2a: Cofagrigus|Cofagrigus, L50, F|100/100",
+            "|-activate|p2a: Cofagrigus|ability: Mummy|p1a: Delphox|[ability] Magician",
+            // -block reveals Sweet Veil
+            "|switch|p2a: Alcremie|Alcremie, L50, F|100/100",
+            "|-block|p2a: Alcremie|ability: Sweet Veil|[of] p2a: Alcremie",
+            // Silent opponent Regenerator heal must be suppressed for CTS zero-leakage
+            "|-heal|p2a: Espeon|100/100|[from] ability: Regenerator|[silent]",
+            // Locked move continuation emits compensating PpChange
+            "|move|p1a: Delphox|Outrage|p2a: Alcremie|[from] lockedmove",
+            // Power Swap with space after comma parses both atk and spa
+            "|-swapboost|p1a: Delphox|p2a: Alcremie|atk, spa|[from] move: Power Swap",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        let req_json = r#"{"active":[{"moves":[{"move":"Flamethrower","id":"flamethrower","pp":15,"maxpp":16,"target":"normal","disabled":false}],"maybeTrapped":true}],"side":{"name":"P1","id":"p1","pokemon":[{"ident":"p1: Delphox","details":"Delphox, L50, F","condition":"150/150","active":true,"stats":{"atk":80,"def":90,"spa":140,"spd":110,"spe":120},"moves":["flamethrower"],"baseAbility":"magician","item":"hardstone"},{"ident":"p1: Orthworm","details":"Orthworm, L50, M","condition":"166/166","active":false,"stats":{"atk":100,"def":160,"spa":70,"spd":75,"spe":80},"moves":["stealthrock"],"baseAbility":"eartheater","item":""}]}}"#;
+
+        let evs = adapter.parse_protocol(&logs, Some(req_json)).unwrap();
+        assert!(validate_viewer_isolation(&evs, Viewer::P1).is_empty());
+
+        // Magic Bounce revealed without recording Stealth Rock on Espeon
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::RevealAbility { side, ability, .. }
+            if *side == Side::P2 && ability == "magicbounce"
+        )));
+        assert!(!evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::Move { side, move_id, .. }
+            if *side == Side::P2 && move_id == "stealthrock"
+        )));
+
+        // Earth Eater attributed to p1a Orthworm (NOT p2a Espeon)
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::RevealAbility { side, ability, .. }
+            if *side == Side::P1 && ability == "eartheater"
+        )));
+        assert!(!evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::RevealAbility { side, ability, .. }
+            if *side == Side::P2 && ability == "eartheater"
+        )));
+
+        // Magician attributed to p1a Delphox AND emitted ItemState::Removed for p2a Espeon
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::RevealAbility { side, ability, .. }
+            if *side == Side::P1 && ability == "magician"
+        )));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::RevealItem { side, item, state: ItemState::Removed, .. }
+            if *side == Side::P2 && item == "hardstone"
+        )));
+
+        // Fling Leppa Berry did NOT mark p1a Delphox's own item as consumed
+        assert!(!evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::RevealItem { side, item, state: ItemState::Consumed, .. }
+            if *side == Side::P1 && item == "leppaberry"
+        )));
+
+        // Mummy revealed Cofagrigus AND changed Delphox's ability
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::AbilityChange { side, ability, old_ability, .. }
+            if *side == Side::P1 && ability == "mummy" && old_ability.as_deref() == Some("magician")
+        )));
+
+        // -block revealed Sweet Veil on p2a Alcremie
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::RevealAbility { side, ability, .. }
+            if *side == Side::P2 && ability == "sweetveil"
+        )));
+
+        // Silent opponent Regenerator was suppressed
+        assert!(!evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::RevealAbility { side, ability, .. }
+            if *side == Side::P2 && ability == "regenerator"
+        )));
+
+        // Locked move continuation emitted compensating +1 PpChange
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::PpChange { side, move_id, delta: 1, .. }
+            if *side == Side::P1 && move_id == "outrage"
+        )));
+
+        // maybeTrapped prevented switch actions in Request
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            PkAIEvent::Request { slot_requests, legal_actions, .. }
+            if slot_requests.first().is_some_and(|sr| sr.trapped)
+                && !legal_actions.iter().any(|a| matches!(a, PkAIAction::Switch { .. }))
         )));
     }
 }

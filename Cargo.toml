@@ -1,6 +1,6 @@
 [package]
 name = "pkai"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2021"
 rust-version = "1.75"
 description = "PkAI v3.0: Strongly-typed, viewer-isolated, multi-mode Pokémon AI battle protocol, O(1) action codecs, streaming compressed JSONL I/O, and Pokémon Showdown adapter"
