@@ -411,10 +411,10 @@ impl ShowdownAdapter {
                     self.emit_preview(&mut out, req_val.as_ref());
                 }
                 "upkeep" => {
-                    for s in 0..2usize {
-                        if self.wish_turns_rem[s] > 0 {
-                            self.wish_turns_rem[s] -= 1;
-                            if self.wish_turns_rem[s] == 0 {
+                    for (s, rem) in self.wish_turns_rem.iter_mut().enumerate() {
+                        if *rem > 0 {
+                            *rem -= 1;
+                            if *rem == 0 {
                                 out.push(PkAIEvent::SlotCondition {
                                     side: s as u8,
                                     slot: 0,
