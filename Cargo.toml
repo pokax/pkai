@@ -9,7 +9,7 @@ readme = "README.md"
 homepage = "https://github.com/pokax/pkai"
 repository = "https://github.com/pokax/pkai"
 documentation = "https://docs.rs/pkai"
-keywords = ["pokemon", "ai", "protocol", "reinforcement-learning", "showdown"]
+keywords = ["pokemon", "ai", "protocol", "game-ai", "showdown"]
 categories = ["games", "encoding"]
 exclude = [
     ".editorconfig",
