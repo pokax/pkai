@@ -1,0 +1,15 @@
+[package]
+name = "pkai"
+version = "2.0.0"
+edition = "2021"
+description = "PkAI v2.0: Strongly-typed, viewer-isolated Pokémon AI battle protocol, quantized codecs, compressed JSONL I/O, and bidirectional Pokémon Showdown adapter"
+license = "MIT"
+repository = "https://github.com/pokax/pkai"
+keywords = ["pokemon", "ai", "protocol", "reinforcement-learning", "showdown"]
+categories = ["games", "encoding"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zstd = "0.13"
+flate2 = "1"
