@@ -1002,8 +1002,14 @@ impl ShowdownAdapter {
                             continue;
                         }
                     }
+                    // A chained Round is a reordered, independently chosen move.
+                    // Sleep Talk or Copycat calling Round still costs no Round PP.
                     let is_free_pp = from_tag.is_some_and(|ft| {
-                        ft == "lockedmove" || ft.starts_with("move: ") || ft == "Pursuit"
+                        ft == "lockedmove"
+                            || ft == "Pursuit"
+                            || ft.strip_prefix("move: ").is_some_and(|source| {
+                                mv_id != "round" || !source.eq_ignore_ascii_case("round")
+                            })
                     });
                     let opp_side = side.opponent();
                     let is_must_pressure = matches!(
@@ -3097,6 +3103,37 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(
             e,
             PkAIEvent::Revive { side, hp_num: 96, hp_den: 192, .. } if *side == Side::P1
+        )));
+    }
+
+    #[test]
+    fn chained_round_spends_pp_but_called_round_is_free() {
+        let mut adapter = ShowdownAdapter::new(
+            Side::P1,
+            "gen9championsbssregmd",
+            false,
+            FormatShape::SINGLES_63,
+            RulesetSpec::champions_reg_md(),
+        )
+        .unwrap();
+        let logs = [
+            "|poke|p2|Ariados, L50, F",
+            "|switch|p2a: Ariados|Ariados, L50, F|100/100",
+            "|move|p2a: Ariados|Round|p1a: Salamence|[from] move: Round",
+        ]
+        .map(String::from);
+        let events = adapter.parse_protocol(&logs, None).unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event, PkAIEvent::Move { move_id, .. } if move_id == "round"
+        )));
+        assert!(!events.iter().any(|event| matches!(
+            event, PkAIEvent::PpChange { move_id, .. } if move_id == "round"
+        )));
+        let called =
+            ["|move|p2a: Ariados|Round|p1a: Salamence|[from] move: Sleep Talk".to_string()];
+        let events = adapter.parse_protocol(&called, None).unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event, PkAIEvent::PpChange { move_id, delta: 1, .. } if move_id == "round"
         )));
     }
 
